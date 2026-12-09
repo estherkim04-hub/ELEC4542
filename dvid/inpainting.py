@@ -36,7 +36,13 @@ def load_model(model_id=None):
         from diffusers import StableDiffusionInpaintPipeline, StableDiffusionXLInpaintPipeline
         cls = StableDiffusionXLInpaintPipeline if "sdxl" in model_id.lower() else StableDiffusionInpaintPipeline
         _PIPE = cls.from_pretrained(model_id, torch_dtype=torch.float16)
-        _PIPE.enable_model_cpu_offload()
+        # Offload saves memory on small (Colab) GPUs but is slow; on a cluster
+        # GPU with >= 12 GB set DVID_CPU_OFFLOAD=0 to keep the model on the GPU.
+        if os.getenv("DVID_CPU_OFFLOAD", "1") == "1":
+            _PIPE.enable_model_cpu_offload()
+        else:
+            _PIPE = _PIPE.to("cuda")
+        _PIPE.set_progress_bar_config(disable=True)
         _PIPE_MODEL = model_id
     return _PIPE
 

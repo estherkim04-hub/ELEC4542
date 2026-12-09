@@ -318,7 +318,8 @@ def _align_to_ring(est, depth, ring, trim=0.2, iters=2):
 
 
 def add_to_scene(scene, completed_rgb, hole_mask, T, rendered_depth=None,
-                 ring_px=4, edge_thresh=0.1, return_stats=False):
+                 ring_px=4, edge_thresh=0.1, return_stats=False,
+                 tau=None, conf_mode="disc", prev=None, conf_params=None):
     """Add the inpainted pixels (hole_mask == True) of `completed_rgb`, seen from
     pose `T`, to the scene, so later frames re-render them instead of
     re-inpainting (Condition D). Returns a NEW Scene; never mutates `scene`.
@@ -332,6 +333,12 @@ def add_to_scene(scene, completed_rgb, hole_mask, T, rendered_depth=None,
 
     rendered_depth: render()'s depth for this pose (saves a re-render).
     return_stats=True also returns a dict (mode, added, rejected, a/b fit).
+
+    Condition E (confidence-guided reuse): with `tau` set, a point that passes
+    the D filters is added only if reuse_confidence(...) >= tau. tau=None or
+    tau=0 gives exactly Condition D; tau=inf adds nothing, so the scene never
+    changes and the frames equal Condition C. `conf_mode` is "disc" (depth
+    discontinuity) or "disc+reproj" (also needs `prev`, see reuse_confidence).
     """
     assert isinstance(scene, Scene)
     check_rgb(completed_rgb, "completed_rgb")
@@ -362,6 +369,15 @@ def add_to_scene(scene, completed_rgb, hole_mask, T, rendered_depth=None,
         keep &= (new_depth >= 0.8 * rd.min()) & (new_depth <= 1.25 * rd.max())
     keep &= ~(dilate(depth_edges(np.where(keep | ~hole_mask, new_depth, 0).astype(np.float32),
                                  edge_thresh), 1) & hole_mask)
+    if tau is not None and tau > 0:
+        if np.isinf(tau):
+            keep = np.zeros_like(keep)
+        else:
+            conf = reuse_confidence(new_depth, rendered_depth, hole_mask, completed_rgb,
+                                    T, scene.K, mode=conf_mode, prev=prev,
+                                    **(conf_params or {}))
+            stats["gated"] = int((keep & (conf < tau)).sum())
+            keep &= conf >= tau
     stats["added"] = int(keep.sum())
     stats["rejected"] = int(hole_mask.sum() - keep.sum())
     if not keep.any():
@@ -373,6 +389,96 @@ def add_to_scene(scene, completed_rgb, hole_mask, T, rendered_depth=None,
     out = Scene(points=np.concatenate([scene.points, P_world.astype(np.float32)]),
                 colors=np.concatenate([scene.colors, completed_rgb[v, u]]), K=scene.K)
     return (out, stats) if return_stats else out
+
+
+def discontinuity_confidence(new_depth, rendered_depth, hole_mask, edge_thresh=0.05,
+                             scale_px=16.0):
+    """Confidence in [0, 1] that a hole pixel is far from an occlusion boundary.
+
+    Builds the depth map the scene would have after the update (new depth in
+    the holes, rendered depth elsewhere), marks depth discontinuities
+    (|log depth| jump > edge_thresh to a 4-neighbour, see depth_edges), and maps
+    each pixel's distance to the nearest one to 1 - exp(-dist / scale_px).
+    Next to an occluder the background-depth guess is least trustworthy and
+    reused content smears, so those pixels are re-inpainted first as tau grows:
+    with scale_px=16, tau=0.5 keeps pixels >= 11 px from an edge, tau=0.8
+    >= 26 px, tau=0.95 >= 48 px. 1 outside holes.
+    """
+    import cv2
+    d = np.where(hole_mask, new_depth, rendered_depth).astype(np.float32)
+    edges = depth_edges(d, edge_thresh)
+    if not edges.any():
+        return np.ones(hole_mask.shape, np.float32)
+    dist = cv2.distanceTransform((~edges).astype(np.uint8), cv2.DIST_L2, 5)
+    conf = 1.0 - np.exp(-dist / scale_px)
+    return np.where(hole_mask, conf, 1.0).astype(np.float32)
+
+
+def reprojection_confidence(new_depth, hole_mask, completed_rgb, T, K, prev,
+                            depth_tol=0.05, color_scale=20.0):
+    """Confidence in [0, 1] from agreement with the previous frame.
+
+    prev = (prev_rgb, prev_depth, prev_T): the previous output frame, its depth
+    (0 = unknown) and its world-to-camera pose. Each hole pixel is lifted with
+    `new_depth` and projected into the previous camera:
+    - lands where the previous frame saw a FARTHER surface (relative gap >
+      depth_tol): free-space violation, i.e. the point would have occluded what
+      was seen, so its depth is wrong -> exp(-(gap - tol) / tol);
+    - lands on the same surface (|gap| <= tol): colour agreement,
+      exp(-mean |dRGB| / color_scale);
+    - out of view, behind a nearer surface, or unknown depth: no evidence, 1.
+    """
+    conf = np.ones(hole_mask.shape, np.float32)
+    if prev is None or not hole_mask.any():
+        return conf
+    prev_rgb, prev_depth, prev_T = prev
+    sel = hole_mask & (new_depth > NEAR) & np.isfinite(new_depth)
+    if not sel.any():
+        return conf
+    P_cam, v, u = unproject(np.where(sel, new_depth, 0).astype(np.float32), K)
+    P_world = (P_cam - T[:3, 3]) @ T[:3, :3]
+    Q = P_world @ prev_T[:3, :3].T + prev_T[:3, 3]
+    z = Q[:, 2]
+    c = np.ones(len(z), np.float32)
+    front = z > NEAR
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pu = np.rint(K[0, 0] * Q[:, 0] / z + K[0, 2])
+        pv = np.rint(K[1, 1] * Q[:, 1] / z + K[1, 2])
+    inb = front & np.isfinite(pu) & np.isfinite(pv) & (pu >= 0) & (pu < W) & (pv >= 0) & (pv < H)
+    i = np.nonzero(inb)[0]
+    pu, pv = pu[i].astype(np.int64), pv[i].astype(np.int64)
+    dp = prev_depth[pv, pu].astype(np.float64)
+    known = dp > 0
+    gap = (dp - z[i]) / np.maximum(z[i], 1e-6)
+    violate = known & (gap > depth_tol)
+    same = known & (np.abs(gap) <= depth_tol)
+    ci = np.ones(len(i), np.float32)
+    ci[violate] = np.exp(-(gap[violate] - depth_tol) / depth_tol)
+    diff = np.abs(completed_rgb[v[i], u[i]].astype(np.float32)
+                  - prev_rgb[pv, pu].astype(np.float32)).mean(axis=1)
+    ci[same] = np.exp(-diff[same] / color_scale)
+    c[i] = ci
+    conf[v, u] = c
+    return conf
+
+
+def reuse_confidence(new_depth, rendered_depth, hole_mask, completed_rgb, T, K,
+                     mode="disc", prev=None, disc_edge=0.05, disc_scale_px=16.0,
+                     depth_tol=0.05, color_scale=20.0):
+    """Per-pixel confidence for reusing inpainted content (Condition E).
+
+    mode "disc": discontinuity_confidence only. "disc+reproj": the minimum of
+    that and reprojection_confidence against `prev` (1 where prev is None).
+    """
+    if mode not in ("disc", "disc+reproj"):
+        raise ValueError(f"unknown confidence mode {mode!r}")
+    conf = discontinuity_confidence(new_depth, rendered_depth, hole_mask,
+                                    edge_thresh=disc_edge, scale_px=disc_scale_px)
+    if mode == "disc+reproj":
+        conf = np.minimum(conf, reprojection_confidence(
+            new_depth, hole_mask, completed_rgb, T, K, prev,
+            depth_tol=depth_tol, color_scale=color_scale))
+    return conf
 
 
 # --------------------------------------------------------------------------- #
