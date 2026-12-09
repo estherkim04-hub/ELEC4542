@@ -1,45 +1,82 @@
-"""Member 2: inpainting and compositing.
+"""Pretrained diffusion inpainting and exact selective compositing (Member 2).
 
-`inpaint` is a STUB (fills holes with the mean colour of the valid pixels and
-slightly perturbs the rest, mimicking a VAE round-trip) so that the pipeline
-and conditions B vs C are already distinguishable. Replace it with the real
-diffusion inpainter; keep the signature and contract checks.
-
-`selective_composite` is already the final implementation.
+Production deliberately fails without a GPU rather than silently returning fake
+pixels. Tests inject a deterministic lightweight backend; that backend must not
+be used to support experimental quality claims.
 """
+import os
 import numpy as np
+from PIL import Image
+from .contracts import H, W, check_mask, check_rgb
 
-from .contracts import check_mask, check_rgb
+DEFAULT_MODEL = "stable-diffusion-v1-5/stable-diffusion-inpainting"
+DEFAULT_PROMPT = (
+    "Photorealistic real-world scene, preserve original architecture and materials, "
+    "consistent perspective and lighting, natural textures, no new objects"
+)
+_PIPE = None
+_PIPE_MODEL = None
+_BACKEND = None
+
+
+def set_inpainting_backend(fn):
+    """Inject a callable for tests only; None restores genuine diffusion."""
+    global _BACKEND
+    _BACKEND = fn
+
+
+def load_model(model_id=None):
+    """Load and cache a pretrained inpainting pipeline on a CUDA accelerator."""
+    global _PIPE, _PIPE_MODEL
+    import torch
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA GPU required for real diffusion; no fake fallback is allowed")
+    model_id = model_id or os.getenv("DVID_INPAINT_MODEL", DEFAULT_MODEL)
+    if _PIPE is None or model_id != _PIPE_MODEL:
+        from diffusers import StableDiffusionInpaintPipeline, StableDiffusionXLInpaintPipeline
+        cls = StableDiffusionXLInpaintPipeline if "sdxl" in model_id.lower() else StableDiffusionInpaintPipeline
+        _PIPE = cls.from_pretrained(model_id, torch_dtype=torch.float16)
+        _PIPE.enable_model_cpu_offload()
+        _PIPE_MODEL = model_id
+    return _PIPE
 
 
 def inpaint(warped_rgb, hole_mask, seed=0):
-    """Return the inpainting model's RAW full decoded frame (no compositing).
-
-    Must return the model output for ALL pixels, including outside the mask:
-    condition B uses it as-is.
-    """
+    """Return raw FULL model output (B); never composite outside the mask here."""
     check_rgb(warped_rgb, "warped_rgb")
     check_mask(hole_mask, "hole_mask")
-
-    rng = np.random.default_rng(seed)
-    out = warped_rgb.astype(np.int16)
-    out += rng.integers(-3, 4, size=out.shape, dtype=np.int16)  # fake VAE drift
-    if hole_mask.any() and (~hole_mask).any():
-        out[hole_mask] = warped_rgb[~hole_mask].mean(axis=0).astype(np.int16)
-    raw = np.clip(out, 0, 255).astype(np.uint8)
-
+    if not isinstance(seed, (int, np.integer)):
+        raise TypeError("seed must be an integer")
+    if _BACKEND is not None:
+        raw = _BACKEND(warped_rgb, hole_mask, int(seed))
+    elif not hole_mask.any():
+        raw = warped_rgb.copy()
+    else:
+        import torch
+        pipe = load_model()
+        generator = torch.Generator(device="cpu").manual_seed(int(seed))
+        with torch.inference_mode():
+            result = pipe(
+                prompt=os.getenv("DVID_PROMPT", DEFAULT_PROMPT),
+                negative_prompt=os.getenv("DVID_NEGATIVE_PROMPT", "duplicate objects, distortions, blurry, watermark"),
+                image=Image.fromarray(warped_rgb),
+                mask_image=Image.fromarray((hole_mask.astype(np.uint8) * 255)),
+                width=W, height=H,
+                num_inference_steps=int(os.getenv("DVID_STEPS", "25")),
+                guidance_scale=float(os.getenv("DVID_GUIDANCE", "7.5")),
+                generator=generator,
+            ).images[0]
+        raw = np.asarray(result.convert("RGB"), dtype=np.uint8)
     check_rgb(raw, "raw_inpainted_rgb")
     return raw
 
 
 def selective_composite(warped_rgb, raw_inpainted_rgb, hole_mask):
-    """Keep warped pixels where valid, take inpainted pixels only inside holes."""
+    """For C/D, preserve every valid warped pixel bit-for-bit."""
     check_rgb(warped_rgb, "warped_rgb")
     check_rgb(raw_inpainted_rgb, "raw_inpainted_rgb")
     check_mask(hole_mask, "hole_mask")
-
     completed = warped_rgb.copy()
     completed[hole_mask] = raw_inpainted_rgb[hole_mask]
-
     check_rgb(completed, "completed_rgb")
     return completed

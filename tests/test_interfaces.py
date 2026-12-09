@@ -82,3 +82,16 @@ def test_pipeline_runs(scene, condition):
     for f in frames:
         check_rgb(f["rgb"])
         check_mask(f["hole_mask"])
+
+
+@pytest.fixture(autouse=True)
+def fake_diffusion_backend():
+    from dvid.inpainting import set_inpainting_backend
+    def fake(rgb, hole, seed):
+        out = rgb.copy()
+        out[hole] = np.random.default_rng(seed).integers(
+            0, 256, size=(int(hole.sum()), 3), dtype=np.uint8)
+        return out
+    set_inpainting_backend(fake)
+    yield
+    set_inpainting_backend(None)
