@@ -204,7 +204,6 @@ _RAFT = None
 def raft_flow(device="cuda"):
     """torchvision RAFT-large as a flow_fn for flow_warping_error (GPU advised)."""
     import torch
-    import torch.nn.functional as F
     from torchvision.models.optical_flow import raft_large, Raft_Large_Weights
     global _RAFT
     if _RAFT is None or _RAFT[0] != device:

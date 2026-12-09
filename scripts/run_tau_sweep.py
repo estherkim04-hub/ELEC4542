@@ -10,9 +10,14 @@ same pixels.
 
 Conditions (labels = output folder names):
     A_warp, B_full, C_selective, D_reuse     baselines
-    E_disc_tau<τ>                            reuse gated by depth-discontinuity confidence
-    E_reproj_tau<τ>                          ... and reprojection consistency with frame t-1
+    E_proposed_tau<τ>     c = exp(-α e_boundary - β e_reproj) >= τ   (dvid/reuse.py)
+    E_boundary_tau<τ>     ablation: boundary term only, same number of pixels per frame
+    E_random_tau<τ>       ablation: random pixels, same number per frame
+    (suffix _nostored: gate only new points, not points already in the scene)
 E with tau=0 is D and with tau=inf is C, so those two are not run again.
+Each frame row also carries RQ1 statistics ("rq1": error binned by distance to
+the estimated depth boundary, by age and display count of reused content, and
+by confidence; Spearman rho of confidence vs error). See analyze_rq1.py.
 
 All conditions, including C, are produced by dvid.pipeline.run_sequence from
 the same source scene, so E's endpoints equal C and D exactly.
@@ -38,9 +43,13 @@ from dvid.evaluation import (flow_warping_error, frame_metrics,  # noqa: E402
                              temporal_reprojection_error)
 from dvid.geometry import fill_background_depth, scene_from_rgbd  # noqa: E402
 from dvid.pipeline import run_sequence  # noqa: E402
+from dvid.reuse import ReusePolicy, boundary_distance  # noqa: E402
 
 BASELINES = ("A_warp", "B_full", "C_selective", "D_reuse")
-MODES = {"disc": "disc", "reproj": "disc+reproj"}
+MODES = ("proposed", "boundary", "random")
+DIST_BINS = [0, 2, 4, 8, 16, 32, 64, np.inf]           # px to estimated depth edge
+AGE_BINS = [0, 1, 2, 3, 4, 6, 9, 13, np.inf]          # 0 = inpainted this frame
+CONF_BINS = list(np.linspace(0, 1, 11))
 
 
 def read_rgb(p):
@@ -69,15 +78,56 @@ def find_sequences(root, bands=None):
     return seqs
 
 
-def condition_specs(baselines, taus, modes):
+def condition_specs(baselines, taus, modes, gate_stored=True, alpha=4.0, beta=1.0):
     specs = [dict(label=c, condition=c) for c in baselines]
+    suffix = "" if gate_stored else "_nostored"
     for m in modes:
         for tau in taus:
             if tau <= 0 or np.isinf(tau):
                 continue  # == D / == C
-            specs.append(dict(label=f"E_{m}_tau{tau:.2f}", condition="E_conf",
-                              tau=float(tau), conf_mode=MODES[m]))
+            specs.append(dict(label=f"E_{m}_tau{tau:.2f}{suffix}", condition="E_conf",
+                              tau=float(tau), score=m, gate_stored=gate_stored,
+                              alpha=alpha, beta=beta))
     return specs
+
+
+def _binned(values, err, edges):
+    """[[sum_err, n], ...] per bin of `values` (pixel-level, pooled later)."""
+    b = np.digitize(values, edges[1:-1], right=False)
+    sums = np.bincount(b, weights=err, minlength=len(edges) - 1)
+    cnts = np.bincount(b, minlength=len(edges) - 1)
+    return [[float(s), int(c)] for s, c in zip(sums, cnts)]
+
+
+def _spearman(a, b, rng, max_n=50000):
+    if len(a) < 10:
+        return float("nan")
+    if len(a) > max_n:
+        i = rng.choice(len(a), max_n, replace=False)
+        a, b = a[i], b[i]
+    ra, rb = np.argsort(np.argsort(a)), np.argsort(np.argsort(b))
+    if ra.std() == 0 or rb.std() == 0:
+        return float("nan")
+    return float(np.corrcoef(ra, rb)[0, 1])
+
+
+def rq1_stats(rgb, gt, fixed_hole, boundary_dist, diag, seed=0):
+    """RQ1: where and when is hole error large? GT is used here only to MEASURE."""
+    rng = np.random.default_rng(seed)
+    err = np.abs(rgb.astype(np.float32) - gt.astype(np.float32)).mean(axis=2)
+    out = {"dist": _binned(boundary_dist[fixed_hole], err[fixed_hole], DIST_BINS)}
+    out_rows = {"spearman_dist_err": _spearman(boundary_dist[fixed_hole], err[fixed_hole], rng)}
+    if diag is not None:
+        shown = fixed_hole & (diag["age"] >= 0)          # reused (>=1) or fresh (0)
+        out["age"] = _binned(diag["age"][shown], err[shown], AGE_BINS)
+        out["count"] = _binned(diag["count"][shown], err[shown], AGE_BINS)
+        reused = fixed_hole & (diag["age"] >= 1)
+        if reused.any():
+            c = diag["conf"][reused]
+            out["conf"] = _binned(c, err[reused], CONF_BINS)
+            out_rows["spearman_conf_err"] = _spearman(c, err[reused], rng)
+            out_rows["reused_dist_mean"] = float(np.mean(np.minimum(boundary_dist[reused], 1e4)))
+    return out, out_rows
 
 
 def make_jobs(seqs, seeds, specs):
@@ -119,8 +169,11 @@ def run_job(seq, seed, spec, out_root, opts, flow_fn=None):
     base, K, poses, src, depth0 = load_sequence(seq)
     scene = scene_from_rgbd(src, depth0, K)
     t0 = time.perf_counter()
-    frames = run_sequence(scene, poses, spec["condition"], seed=seed,
-                          tau=spec.get("tau"), conf_mode=spec.get("conf_mode", "disc"))
+    policy = None
+    if spec["condition"] == "E_conf":
+        policy = ReusePolicy(tau=spec["tau"], score=spec["score"], gate_stored=spec["gate_stored"],
+                             alpha=spec["alpha"], beta=spec["beta"], seed=seed)
+    frames = run_sequence(scene, poses, spec["condition"], seed=seed, policy=policy)
     wall = time.perf_counter() - t0
 
     outdir.mkdir(parents=True, exist_ok=True)
@@ -133,21 +186,29 @@ def run_job(seq, seed, spec, out_root, opts, flow_fn=None):
         # SAME correspondence field for every condition: A's depth with the
         # background guess in A's holes (not the condition's own depth).
         corr_depth = fill_background_depth(a_depth, fixed_hole)
+        # Estimated depth boundaries of this view (same for every condition).
+        bdist = boundary_distance(corr_depth)
         reuse = f.get("reuse") or {}
         row = {"clip": seq.name, "band": band_of(seq), "frame": k, "seed": seed,
                "label": spec["label"], "condition": spec["condition"],
-               "tau": spec.get("tau", float("nan")), "conf_mode": spec.get("conf_mode", ""),
+               "tau": spec.get("tau", float("nan")), "score": spec.get("score", ""),
+               "gate_stored": spec.get("gate_stored", ""),
                "own_hole_fraction": float(own_hole.mean()),
                "inpainted": bool(own_hole.any() and spec["condition"] != "A_warp"),
                "inpaint_seconds": f["timing"].get("inpaint", 0.0),
                "render_seconds": f["timing"].get("render", 0.0),
                "scene_update_seconds": f["timing"].get("scene_update", 0.0),
-               "points_added": reuse.get("added", 0), "points_gated": reuse.get("gated", 0)}
+               "points_added": reuse.get("added", 0), "points_gated": reuse.get("gated", 0),
+               "stored_rejected_px": reuse.get("stored_rejected_px", 0)}
         gt_p = seq / "gt" / f"frame_{k:04d}.jpg"
         if k > 0 and gt_p.exists():  # frame 0 is the source photo itself
-            row.update(frame_metrics(rgb, read_rgb(gt_p), fixed_hole, own_hole,
+            gt = read_rgb(gt_p)
+            row.update(frame_metrics(rgb, gt, fixed_hole, own_hole,
                                      border_mask(seq, base, opts.border, k, fixed_hole),
                                      use_lpips=opts.lpips, device=opts.device))
+            if fixed_hole.any():
+                row["rq1"], extra = rq1_stats(rgb, gt, fixed_hole, bdist, f.get("diag"), seed + k)
+                row.update(extra)
         if prev is not None:
             for name, region in (("all", np.ones((H, W), bool)), ("hole", prev["fixed_hole"])):
                 r = temporal_reprojection_error(prev["rgb"], rgb, prev["corr_depth"], corr_depth,
@@ -202,10 +263,16 @@ def main(argv=None):
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--baselines", nargs="*", default=list(BASELINES), choices=BASELINES)
     p.add_argument("--taus", type=float, nargs="*", default=[0.2, 0.4, 0.6, 0.8])
-    p.add_argument("--modes", nargs="*", default=["disc"], choices=list(MODES))
+    p.add_argument("--modes", nargs="*", default=list(MODES), choices=list(MODES),
+                   help="E variants: proposed, and the matched-count ablations boundary / random")
+    p.add_argument("--no-gate-stored", action="store_true",
+                   help="ablation: gate only new points (labels get _nostored)")
+    p.add_argument("--alpha", type=float, default=4.0)
+    p.add_argument("--beta", type=float, default=1.0)
     p.add_argument("--lpips", action="store_true")
     p.add_argument("--flow", action="store_true", help="RAFT flow-warping error (torchvision)")
     p.add_argument("--device", default="cuda")
+    p.add_argument("--limit-sequences", type=int, default=None, help="first N sequences only (smoke test)")
     p.add_argument("--shard", default=None, help="i/n: run every n-th job starting at i")
     p.add_argument("--save-frames", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--overwrite", action="store_true")
@@ -217,7 +284,10 @@ def main(argv=None):
     seqs = find_sequences(opts.input, opts.bands)
     if not seqs:
         raise FileNotFoundError(f"no re10k_*_d* sequences for bands {opts.bands} under {opts.input}")
-    jobs = make_jobs(seqs, opts.seeds, condition_specs(opts.baselines, opts.taus, opts.modes))
+    if opts.limit_sequences:
+        seqs = seqs[:opts.limit_sequences]
+    jobs = make_jobs(seqs, opts.seeds, condition_specs(opts.baselines, opts.taus, opts.modes,
+                                                       not opts.no_gate_stored, opts.alpha, opts.beta))
     i, n = parse_shard(opts.shard)
     mine = jobs[i::n]
     if opts.list:

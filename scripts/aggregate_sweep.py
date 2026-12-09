@@ -16,8 +16,8 @@ from pathlib import Path
 
 import numpy as np
 
-ID_COLS = ("clip", "band", "frame", "seed", "label", "condition", "tau", "conf_mode")
-COLORS = {"disc": "#257de0", "disc+reproj": "#f47230"}  # categorical slots 1, 2
+ID_COLS = ("clip", "band", "frame", "seed", "label", "condition", "tau", "score", "gate_stored")
+COLORS = {"proposed": "#257de0", "boundary": "#f47230", "random": "#00b894"}  # categorical slots 1-3
 BASE_MARK = {"C_selective": ("s", "C"), "D_reuse": ("D", "D")}
 INK, INK2, GRID = "#1f1f1f", "#6b6b6b", "#e4e4e4"
 
@@ -32,6 +32,7 @@ def load_rows(out):
 def write_csv(path, rows, first=()):
     if not rows:
         return
+    rows = [{k: v for k, v in r.items() if not isinstance(v, (dict, list))} for r in rows]
     keys = set().union(*(r.keys() for r in rows))
     cols = [c for c in first if c in keys] + sorted(keys - set(first))
     with open(path, "w", newline="") as fh:
@@ -52,8 +53,8 @@ def summarize(rows):
     unit_means = []
     for (label, band, clip, seed), group in units.items():
         m = {"label": label, "band": band, "clip": clip, "seed": seed,
-             "tau": group[0]["tau"], "conf_mode": group[0]["conf_mode"],
-             "condition": group[0]["condition"]}
+             "tau": group[0]["tau"], "score": group[0].get("score", ""),
+             "gate_stored": group[0].get("gate_stored", ""), "condition": group[0]["condition"]}
         for key in set().union(*(g.keys() for g in group)) - set(ID_COLS):
             vals = [g[key] for g in group if _num(g.get(key))]
             if vals:
@@ -65,7 +66,8 @@ def summarize(rows):
         for label in sorted({u["label"] for u in sel}):
             g = [u for u in sel if u["label"] == label]
             rec = {"label": label, "band": band_key, "condition": g[0]["condition"],
-                   "tau": g[0]["tau"], "conf_mode": g[0]["conf_mode"], "n_units": len(g)}
+                   "tau": g[0]["tau"], "score": g[0]["score"], "gate_stored": g[0]["gate_stored"],
+                   "n_units": len(g)}
             for key in sorted(set().union(*(u.keys() for u in g)) - set(ID_COLS)):
                 vals = [u[key] for u in g if _num(u.get(key))]
                 if vals:
@@ -89,7 +91,8 @@ def pareto_figure(summary, x_key, y_key, path, y_higher_better=True):
         C, D = rows.get("C_selective"), rows.get("D_reuse")
         for mode, color in COLORS.items():
             pts = sorted((s["tau"], s[x_key], s[y_key]) for s in rows.values()
-                         if s["condition"] == "E_conf" and s["conf_mode"] == mode)
+                         if s["condition"] == "E_conf" and s["score"] == mode
+                         and s["gate_stored"] is not False)
             if not pts:
                 continue
             # the curve runs from D (tau=0) through the E points to C (tau=inf)
@@ -111,7 +114,8 @@ def pareto_figure(summary, x_key, y_key, path, y_higher_better=True):
                             xytext=(7, 4), fontsize=9, color=INK, weight="bold")
                 drawn = True
         ax.set_title("all bands" if band == "all" else f"d_norm = {band:g}", fontsize=9, color=INK)
-        ax.set_xlabel(x_key.replace("_", " ") + "  (lower = steadier)", fontsize=8, color=INK2)
+        ax.set_xlabel(x_key.replace("_", " ") + ("  (lower = steadier)" if "temporal" in x_key
+                                                  or "flow" in x_key else ""), fontsize=8, color=INK2)
         ax.grid(color=GRID, lw=0.8)
         ax.set_axisbelow(True)
         for side in ("top", "right"):
@@ -142,10 +146,13 @@ def main(argv=None):
     write_csv(a.output / "metrics.csv", rows, ID_COLS)
     summary = summarize(rows)
     write_csv(a.output / "summary.csv", summary,
-              ("label", "band", "condition", "tau", "conf_mode", "n_units"))
+              ("label", "band", "condition", "tau", "score", "gate_stored", "n_units"))
     for y in a.y:
         if pareto_figure(summary, a.x, y, a.output / f"pareto_{y}", not y.endswith("LPIPS")):
             print("figure:", a.output / f"pareto_{y}.png")
+        # matched-ratio view: at equal reuse fraction, which pixels to reuse matters
+        if pareto_figure(summary, "reuse_fraction", y, a.output / f"reuse_vs_{y}", not y.endswith("LPIPS")):
+            print("figure:", a.output / f"reuse_vs_{y}.png")
     print(f"{len(rows)} frame rows -> metrics.csv, {len(summary)} rows -> summary.csv")
     return summary
 

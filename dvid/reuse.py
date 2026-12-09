@@ -1,0 +1,251 @@
+"""Condition E: confidence-gated temporal reuse.
+
+Every inpainted pixel p gets a reuse confidence
+
+    c(p) = exp(-alpha * e_boundary(p) - beta * e_reproj(p))      in (0, 1]
+
+and is reused only if c(p) >= tau. Both error terms use ONLY what the method
+itself observes (rendered/estimated depth, the previous OUTPUT frame and its
+camera); ground truth is never used for gating, only for evaluation.
+
+e_boundary(p) = exp(-dist(p) / scale_px), dist = distance in pixels to the nearest
+    discontinuity of the ESTIMATED depth map (|d log z| > edge_thresh between
+    neighbours). Image borders are not depth discontinuities. 1 on an edge, -> 0
+    far away. Hypothesis (RQ1): single-image 3D points near depth edges are wrong
+    most often (flying pixels, wrong foreground/background assignment).
+e_reproj(p) = disagreement with frame t-1 after lifting p to 3D and projecting it
+    into the previous camera:
+      (gap - tol) / tol      if t-1 saw a FARTHER surface there (free-space
+                             violation: p would have hidden it, so p's depth is wrong)
+      |dRGB| / color_scale   if t-1 saw the same surface (|gap| <= tol)
+      0                      out of view, occluded at t-1, unknown depth, or t = 0
+    Stored with each point at insertion.
+
+The gate acts twice per frame:
+  1. stored points: an inpainted point that wins a pixel of the current view is
+     re-scored (e_boundary in the CURRENT view, its stored e_reproj) and, if it
+     fails, removed from the scene, so the region is re-inpainted;
+  2. new points: after inpainting, only candidates that pass are added.
+tau = 0 never gates (== Condition D); tau = inf adds nothing (== Condition C).
+
+Ablations (score): "proposed" (above), "boundary" (beta = 0) and "random".
+With matched=True (default) the ablations remove/add exactly as many pixels
+per frame as "proposed" would at the same tau, choosing WHICH by their own score,
+so any difference at a given tau is due to the choice of pixels, not the
+reuse ratio.
+"""
+from dataclasses import dataclass
+
+import numpy as np
+
+from .contracts import H, W
+from .geometry import (NEAR, append_points, depth_edges, fill_background_depth, render,
+                       reuse_candidates, unproject)
+from .inpainting import inpaint, selective_composite
+from .types import Scene
+
+SCORES = ("proposed", "boundary", "random")
+
+
+@dataclass
+class ReusePolicy:
+    tau: float = 0.0
+    score: str = "proposed"
+    matched: bool = True
+    gate_stored: bool = True
+    alpha: float = 4.0
+    beta: float = 1.0
+    edge_thresh: float = 0.05
+    scale_px: float = 8.0
+    depth_tol: float = 0.05
+    color_scale: float = 20.0
+    seed: int = 0
+
+    def __post_init__(self):
+        if self.score not in SCORES:
+            raise ValueError(f"unknown score {self.score!r}")
+        if self.tau < 0:
+            raise ValueError("tau must be >= 0")
+
+    @property
+    def active(self):
+        return self.tau > 0
+
+
+# --------------------------------------------------------------------------- #
+# Error terms and confidence
+# --------------------------------------------------------------------------- #
+def boundary_distance(depth, edge_thresh=0.05):
+    """Distance (px) to the nearest discontinuity of `depth` (0 = invalid is ignored)."""
+    import cv2
+    edges = depth_edges(depth.astype(np.float32), edge_thresh)
+    if not edges.any():
+        return np.full(depth.shape, np.inf, np.float32)
+    return cv2.distanceTransform((~edges).astype(np.uint8), cv2.DIST_L2, 5)
+
+
+def boundary_error(depth, edge_thresh=0.05, scale_px=8.0):
+    return np.exp(-boundary_distance(depth, edge_thresh) / scale_px).astype(np.float32)
+
+
+def reprojection_error(new_depth, mask, rgb, T, K, prev, depth_tol=0.05, color_scale=20.0):
+    """e_reproj for the pixels in `mask` (0 elsewhere). prev = (rgb, depth, T) of
+    the previous output frame, or None."""
+    err = np.zeros((H, W), np.float32)
+    if prev is None or not mask.any():
+        return err
+    prev_rgb, prev_depth, prev_T = prev
+    sel = mask & (new_depth > NEAR) & np.isfinite(new_depth)
+    if not sel.any():
+        return err
+    P_cam, v, u = unproject(np.where(sel, new_depth, 0).astype(np.float32), K)
+    P_world = (P_cam - T[:3, 3]) @ T[:3, :3]
+    Q = P_world @ prev_T[:3, :3].T + prev_T[:3, 3]
+    z = Q[:, 2]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pu = np.rint(K[0, 0] * Q[:, 0] / z + K[0, 2])
+        pv = np.rint(K[1, 1] * Q[:, 1] / z + K[1, 2])
+    inb = (z > NEAR) & np.isfinite(pu) & np.isfinite(pv) & (pu >= 0) & (pu < W) & (pv >= 0) & (pv < H)
+    i = np.nonzero(inb)[0]
+    pu, pv = pu[i].astype(np.int64), pv[i].astype(np.int64)
+    dp = prev_depth[pv, pu].astype(np.float64)
+    gap = (dp - z[i]) / np.maximum(z[i], 1e-6)
+    known = dp > 0
+    violate = known & (gap > depth_tol)
+    same = known & (np.abs(gap) <= depth_tol)
+    e = np.zeros(len(i), np.float32)
+    e[violate] = (gap[violate] - depth_tol) / depth_tol
+    diff = np.abs(rgb[v[i], u[i]].astype(np.float32) - prev_rgb[pv, pu].astype(np.float32)).mean(axis=1)
+    e[same] = diff[same] / color_scale
+    err[v[i], u[i]] = e
+    return err
+
+
+def confidence(e_boundary, e_reproj, alpha=4.0, beta=1.0):
+    return np.exp(-alpha * e_boundary - beta * e_reproj).astype(np.float32)
+
+
+# --------------------------------------------------------------------------- #
+# Selection (proposed threshold, or matched-count ablations)
+# --------------------------------------------------------------------------- #
+def _select(cands, c_prop, e_b, policy, rng):
+    """Boolean mask (subset of `cands`) of pixels that pass the gate. With
+    matched=True the ablations keep the same number as 'proposed' would."""
+    passed = cands & (c_prop >= policy.tau)
+    if policy.score == "proposed":
+        return passed
+    if policy.score == "boundary" and not policy.matched:
+        return cands & (confidence(e_b, 0.0, policy.alpha, 0.0) >= policy.tau)
+    n = int(passed.sum())
+    ys, xs = np.nonzero(cands)
+    if policy.score == "boundary":
+        key = e_b[ys, xs] + 1e-6 * rng.random(len(ys))  # lower e_b = more trusted
+    else:
+        key = rng.random(len(ys))
+    order = np.argsort(key, kind="stable")[:n]
+    out = np.zeros_like(cands)
+    out[ys[order], xs[order]] = True
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Stateful run (D and E)
+# --------------------------------------------------------------------------- #
+def run_reuse(scene, poses, seed=0, policy=None, timer=None):
+    """Condition D (policy None or tau=0) and E. Returns pipeline-style frame dicts
+    with extra per-pixel diagnostics for RQ1 ("diag")."""
+    import time
+    policy = policy or ReusePolicy(tau=0.0)
+    rng = np.random.default_rng(policy.seed + 7919 * seed)
+    n_src = len(scene)
+    born = np.full(0, -1, np.int32)          # metadata for inpainted points only
+    e_rep = np.zeros(0, np.float32)
+    shown = np.zeros(0, np.int32)            # frames in which the point was displayed
+    frames, prev = [], None
+    for t_idx, T in enumerate(poses):
+        tm = {}
+        t0 = time.perf_counter()
+        warped, holes, depth, index = render(scene, T, return_index=True)
+        tm["render"] = time.perf_counter() - t0
+        stats = {"stored_rejected_px": 0, "stored_removed_pts": 0}
+
+        # (1) gate stored inpainted points in the current view
+        reused_px = (index >= n_src)
+        if policy.active and policy.gate_stored and reused_px.any():
+            e_b = boundary_error(depth, policy.edge_thresh, policy.scale_px)
+            er = np.zeros((H, W), np.float32)
+            er[reused_px] = e_rep[index[reused_px] - n_src]
+            c_prop = confidence(e_b, er, policy.alpha, policy.beta)
+            keep_px = _select(reused_px, c_prop, e_b, policy, rng)
+            reject_px = reused_px & ~keep_px
+            if reject_px.any():
+                drop = np.unique(index[reject_px]) - n_src
+                alive = np.ones(len(born), bool)
+                alive[drop] = False
+                scene = Scene(points=np.concatenate([scene.points[:n_src], scene.points[n_src:][alive]]),
+                              colors=np.concatenate([scene.colors[:n_src], scene.colors[n_src:][alive]]),
+                              K=scene.K)
+                born, e_rep, shown = born[alive], e_rep[alive], shown[alive]
+                stats["stored_rejected_px"] = int(reject_px.sum())
+                stats["stored_removed_pts"] = int(len(drop))
+                t0 = time.perf_counter()
+                warped, holes, depth, index = render(scene, T, return_index=True)
+                tm["render"] += time.perf_counter() - t0
+
+        # diagnostics of what is shown from inpainted points this frame
+        reused_px = (index >= n_src)
+        j = index[reused_px] - n_src
+        np.add.at(shown, np.unique(j), 1)
+        age = np.full((H, W), -1, np.int16)
+        count = np.full((H, W), -1, np.int16)
+        conf_map = np.full((H, W), np.nan, np.float32)
+        if reused_px.any():
+            age[reused_px] = (t_idx - born[j]).astype(np.int16)
+            count[reused_px] = shown[j].astype(np.int16)
+            e_b_now = boundary_error(depth, policy.edge_thresh, policy.scale_px)
+            conf_map[reused_px] = confidence(e_b_now[reused_px], e_rep[j], policy.alpha, policy.beta)
+
+        # inpaint what is still missing
+        if holes.any():
+            t0 = time.perf_counter()
+            raw = inpaint(warped, holes, seed=seed)
+            tm["inpaint"] = time.perf_counter() - t0
+            out = selective_composite(warped, raw, holes)
+        else:
+            out = warped
+        age[holes] = 0
+        count[holes] = 0
+
+        # (2) gate new points
+        if holes.any():
+            t0 = time.perf_counter()
+            new_depth, cands, cstats = reuse_candidates(scene, out, holes, T, rendered_depth=depth)
+            stats.update(cstats)
+            er_new = reprojection_error(new_depth, cands, out, T, scene.K, prev,
+                                        policy.depth_tol, policy.color_scale)
+            if policy.active:
+                if np.isinf(policy.tau):
+                    keep = np.zeros_like(cands)
+                else:
+                    comb = np.where(holes, new_depth, depth).astype(np.float32)
+                    e_b = boundary_error(comb, policy.edge_thresh, policy.scale_px)
+                    c_prop = confidence(e_b, er_new, policy.alpha, policy.beta)
+                    keep = _select(cands, c_prop, e_b, policy, rng)
+            else:
+                keep = cands
+            stats["candidates"] = int(cands.sum())
+            stats["gated"] = int((cands & ~keep).sum())
+            stats["added"] = int(keep.sum())
+            if keep.any():
+                scene, v, u = append_points(scene, new_depth, keep, out, T)
+                born = np.concatenate([born, np.full(len(v), t_idx, np.int32)])
+                e_rep = np.concatenate([e_rep, er_new[v, u]])
+                shown = np.concatenate([shown, np.zeros(len(v), np.int32)])
+            tm["scene_update"] = time.perf_counter() - t0
+
+        frames.append({"rgb": out, "hole_mask": holes, "depth": depth,
+                       "hole_fraction": float(holes.mean()), "timing": tm, "reuse": stats,
+                       "diag": {"age": age, "count": count, "conf": conf_map}})
+        prev = (out, fill_background_depth(depth, holes) if holes.any() else depth,
+                np.asarray(T, np.float64))
+    return frames

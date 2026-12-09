@@ -1,21 +1,22 @@
 #!/usr/bin/env bash
-# SLURM:  sbatch scripts/cluster/sweep.slurm        (from the repo root)
-# Each array task takes every N-th job; when all finish, run
-#   sbatch --dependency=afterok:<jobid> --wrap "bash scripts/cluster/aggregate.sh"
-# or simply: bash scripts/cluster/aggregate.sh
-# Adapt partition / gres / time to your cluster (ask: sinfo, or the cluster wiki).
-#SBATCH --job-name=dvid-tau
-#SBATCH --array=0-7
+# HKU CS GPU Farm batch run. Submit from the gateway (gpu2gate1/2), repo root:
+#   sbatch scripts/cluster/sweep.slurm
+# 4 array tasks share the jobs; %2 = at most 2 at once (the farm's per-user GPU limit).
+# Re-submitting skips finished runs. Check: squeue -u $USER ; cancel: scancel <jobid>
+# When all tasks are done: bash scripts/cluster/aggregate.sh
+#SBATCH -J dvid-tau
+#SBATCH -p batch
+#SBATCH --nodes=1
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=24G
-#SBATCH --time=08:00:00
+#SBATCH --time=24:00:00
+#SBATCH --array=0-3%2
+#SBATCH --mail-type=END,FAIL
 #SBATCH --output=slurm-%A_%a.out
-##SBATCH --partition=gpu
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-.}"
 source scripts/cluster/config.sh
-source "$VENV/bin/activate"
-ARGS=(--input "$DATA" --output "$OUT" --bands $BANDS --seeds $SEEDS --taus $TAUS --modes $MODES $EXTRA)
-[[ -n "$BORDER" ]] && ARGS+=(--border "$BORDER")
-python scripts/run_tau_sweep.py "${ARGS[@]}"   # shard from SLURM_ARRAY_TASK_ID/COUNT
+activate
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+mapfile -t ARGS < <(sweep_args)
+python scripts/run_tau_sweep.py "${ARGS[@]}"   # shard = SLURM_ARRAY_TASK_ID of SLURM_ARRAY_TASK_COUNT

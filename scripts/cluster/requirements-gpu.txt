@@ -1,4 +1,4 @@
-# GPU run of the tau sweep (install torch matching the cluster's CUDA first,
+# GPU run of the tau sweep. torch + torchvision are installed first by setup_env.sh (cu118 wheels),
 # see https://pytorch.org/get-started/locally/ ; then: pip install -r this file)
 numpy>=1.26
 pillow>=10
@@ -9,4 +9,3 @@ diffusers>=0.27
 transformers>=4.40
 accelerate>=0.30
 lpips>=0.1.4
-torchvision

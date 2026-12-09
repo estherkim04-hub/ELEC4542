@@ -13,13 +13,16 @@ from PIL import Image
 from dvid import geometry, inpainting
 from dvid.contracts import H, W
 from dvid.evaluation import flow_warping_error, frame_metrics
-from dvid.geometry import (add_to_scene, discontinuity_confidence, pose_from_center,
-                           render, reprojection_confidence, scene_from_rgbd)
+from dvid.geometry import add_to_scene, pose_from_center, render, scene_from_rgbd
+from dvid.inpainting import selective_composite
 from dvid.pipeline import run_sequence
+from dvid.reuse import ReusePolicy, boundary_error, confidence, reprojection_error
 from dvid.types import Scene
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import aggregate_sweep  # noqa: E402
+import analyze_rq1  # noqa: E402
+import analyze_rq3  # noqa: E402
 import run_tau_sweep  # noqa: E402
 
 F = 0.8 * W
@@ -63,101 +66,152 @@ def fake_backend():
     inpainting.set_inpainting_backend(None)
 
 
-POSES = [pose_from_center([x, 0, 0]) for x in (0.0, 0.15, 0.3)]
+POSES = [pose_from_center([x, 0, 0]) for x in (0.0, 0.1, 0.2, 0.3)]
 
 
-def _update(src, tau, **kw):
-    T = POSES[2]
-    warped, holes, depth = render(src, T)
-    out = warped.copy(); out[holes] = 128
-    return add_to_scene(src, out, holes, T, rendered_depth=depth, return_stats=True, tau=tau, **kw)
+def _old_D(scene, poses, seed):
+    """Condition D exactly as before reuse.py (render, inpaint, add_to_scene)."""
+    frames = []
+    for T in poses:
+        warped, holes, depth = render(scene, T)
+        out = warped if not holes.any() else selective_composite(warped, inpainting.inpaint(warped, holes, seed), holes)
+        if holes.any():
+            scene = add_to_scene(scene, out, holes, T, rendered_depth=depth)
+        frames.append(out)
+    return frames
 
 
-def test_tau_zero_is_D_and_inf_adds_nothing(world):
-    _, _, src, _ = world
-    d_scene, d_stats = _update(src, None)
-    e0, _ = _update(src, 0.0)
-    einf, inf_stats = _update(src, float("inf"))
-    assert d_stats["added"] > 0
-    assert np.array_equal(e0.points, d_scene.points)
-    assert len(einf) == len(src) and inf_stats["added"] == 0
-
-
-@pytest.mark.parametrize("mode", ["disc", "disc+reproj"])
-def test_gate_is_monotone_in_tau(world, mode):
-    _, _, src, _ = world
-    prev = None
-    if mode == "disc+reproj":
-        rgb, holes, depth = render(src, POSES[1])
-        prev = (rgb, geometry.fill_background_depth(depth, holes), POSES[1])
-    added = [_update(src, tau, conf_mode=mode, prev=prev)[1]["added"] for tau in (0.0, 0.3, 0.6, 0.9, np.inf)]
-    assert all(a >= b for a, b in zip(added, added[1:])), added
-    assert added[0] > added[3]
-
-
-def test_pipeline_endpoints_equal_C_and_D(world):
+def test_endpoints_equal_C_and_D(world):
     _, _, src, _ = world
     C = run_sequence(src, POSES, "C_selective", seed=1)
     D = run_sequence(src, POSES, "D_reuse", seed=1)
+    old = _old_D(src, POSES, 1)
     E0 = run_sequence(src, POSES, "E_conf", seed=1, tau=0.0)
     Einf = run_sequence(src, POSES, "E_conf", seed=1, tau=float("inf"))
-    for a, b in zip(E0, D):
-        assert np.array_equal(a["rgb"], b["rgb"])
+    for a, b, c in zip(E0, D, old):
+        assert np.array_equal(a["rgb"], b["rgb"]) and np.array_equal(b["rgb"], c)
     for a, b in zip(Einf, C):
         assert np.array_equal(a["rgb"], b["rgb"])
-    assert D[2]["hole_fraction"] < C[2]["hole_fraction"]  # reuse really happened
+    assert D[-1]["hole_fraction"] < C[-1]["hole_fraction"]  # reuse really happened
 
 
-def test_discontinuity_confidence_is_low_at_occlusion_edges():
-    rendered = np.full((H, W), 4.0, np.float32)
-    rendered[:, :300] = 2.0          # foreground on the left
-    holes = np.zeros((H, W), bool)
-    holes[:, 300:400] = True
-    rendered[holes] = 0
-    new = np.where(holes, 4.0, rendered).astype(np.float32)
-    new[:, 300:302] = 2.0            # flying pixels stuck to the foreground edge
-    conf = discontinuity_confidence(new, rendered, holes, scale_px=16)
-    assert conf[:, 302].max() < 0.1            # next to the jump
-    assert conf[:, 330].mean() > conf[:, 310].mean()   # graded with distance
-    assert conf[:, 399].min() > 0.99           # ~100 px away
-    assert (conf[~holes] == 1).all()
+def _total(frames, key):
+    return sum(f["reuse"].get(key, 0) for f in frames)
 
 
-def test_reprojection_confidence_flags_free_space_and_colour():
+def test_gate_is_monotone_in_tau(world):
+    _, _, src, _ = world
+    added = [_total(run_sequence(src, POSES, "E_conf", seed=0, tau=t), "added")
+             for t in (0.0, 0.3, 0.6, 0.9, np.inf)]
+    assert all(a >= b for a, b in zip(added, added[1:])), added
+    assert added[0] > added[2] > 0
+
+
+@pytest.mark.parametrize("score", ["boundary", "random"])
+def test_ablations_match_proposed_count(world, score):
+    _, _, src, _ = world
+    prop = run_sequence(src, POSES, "E_conf", seed=0, policy=ReusePolicy(tau=0.6))
+    abl = run_sequence(src, POSES, "E_conf", seed=0, policy=ReusePolicy(tau=0.6, score=score))
+    # first update happens on identical inputs, so counts must match exactly there
+    first = next(i for i, f in enumerate(prop) if f["reuse"].get("candidates", 0))
+    assert abl[first]["reuse"]["added"] == prop[first]["reuse"]["added"]
+    assert abl[first]["reuse"]["candidates"] == prop[first]["reuse"]["candidates"]
+
+
+def test_stored_points_are_gated_and_tracked(world, monkeypatch):
+    _, _, src, _ = world
+    from dvid import reuse
+    # Points look perfect when inserted, then sit on an edge in every later view:
+    # the stored-point gate must remove them (and only when enabled).
+    state = {"stage": None}
+    real = reuse.boundary_error
+    def fake_boundary(depth, *a, **k):
+        return np.ones_like(real(depth, *a, **k)) if state["stage"] == "stored" else np.zeros((H, W), np.float32)
+    monkeypatch.setattr(reuse, "boundary_error", lambda d, *a, **k: fake_boundary(d, *a, **k))
+    real_render = reuse.render
+    def render_tag(*a, **k):
+        state["stage"] = "stored"  # boundary_error right after a render scores stored points
+        return real_render(*a, **k)
+    real_cands = reuse.reuse_candidates
+    def cands_tag(*a, **k):
+        state["stage"] = "new"
+        return real_cands(*a, **k)
+    monkeypatch.setattr(reuse, "render", render_tag)
+    monkeypatch.setattr(reuse, "reuse_candidates", cands_tag)
+    frames = run_sequence(src, POSES, "E_conf", seed=0, policy=ReusePolicy(tau=0.5))
+    nost = run_sequence(src, POSES, "E_conf", seed=0, policy=ReusePolicy(tau=0.5, gate_stored=False))
+    assert _total(frames, "added") > 0
+    assert _total(frames, "stored_rejected_px") > 0
+    assert _total(nost, "stored_rejected_px") == 0
+    assert frames[-1]["hole_fraction"] > nost[-1]["hole_fraction"]   # rejected -> re-inpainted
+    monkeypatch.undo()
+    D = run_sequence(src, POSES, "D_reuse", seed=0)
+    last = D[-1]["diag"]
+    reused = last["age"] >= 1
+    assert reused.any()
+    assert last["count"][reused].min() >= 1 and last["age"][reused].max() <= len(POSES) - 1
+    assert np.isfinite(last["conf"][reused]).all()
+    assert (last["age"][D[-1]["hole_mask"]] == 0).all()
+
+
+def test_boundary_error_uses_depth_edges_not_image_border():
+    depth = np.full((H, W), 4.0, np.float32)
+    depth[:, :300] = 2.0
+    e = boundary_error(depth, scale_px=8)
+    assert e[:, 300].min() > 0.9 and e[:, 340].max() < 0.01
+    assert e[0, 800] < 0.01 and e[H // 2, W - 1] < 0.01   # image border is not an edge
+    flat = boundary_error(np.full((H, W), 3.0, np.float32))
+    assert (flat == 0).all()
+
+
+def test_reprojection_error_free_space_and_colour():
     T = np.eye(4)
-    holes = np.zeros((H, W), bool); holes[200:260, 400:460] = True
+    m = np.zeros((H, W), bool); m[200:260, 400:460] = True
     new = np.full((H, W), 3.0, np.float32)
     rgb = np.full((H, W, 3), 100, np.uint8)
-    # previous view (same pose) saw a surface FARTHER away -> violation
-    c = reprojection_confidence(new, holes, rgb, T, K, (rgb, np.full((H, W), 5.0, np.float32), T))
-    assert c[holes].max() < 0.01
-    # same surface, same colour -> fully confident; different colour -> low
+    far = np.full((H, W), 5.0, np.float32)
+    assert reprojection_error(new, m, rgb, T, K, (rgb, far, T))[m].min() > 5     # violation
     same = np.full((H, W), 3.0, np.float32)
-    assert reprojection_confidence(new, holes, rgb, T, K, (rgb, same, T))[holes].min() == pytest.approx(1)
-    other = np.full((H, W, 3), 200, np.uint8)
-    assert reprojection_confidence(new, holes, rgb, T, K, (other, same, T))[holes].max() < 0.01
-    # previous view saw something NEARER (point was occluded) -> no evidence
-    near = np.full((H, W), 1.0, np.float32)
-    assert reprojection_confidence(new, holes, rgb, T, K, (other, near, T))[holes].min() == 1
+    assert reprojection_error(new, m, rgb, T, K, (rgb, same, T))[m].max() == 0
+    other = np.full((H, W, 3), 140, np.uint8)
+    assert reprojection_error(new, m, rgb, T, K, (other, same, T))[m] == pytest.approx(2.0)
+    near = np.full((H, W), 1.0, np.float32)                                      # occluded at t-1
+    assert reprojection_error(new, m, rgb, T, K, (other, near, T))[m].max() == 0
+    assert reprojection_error(new, m, rgb, T, K, None).max() == 0
+    c = confidence(np.zeros((H, W)), reprojection_error(new, m, rgb, T, K, (other, same, T)), beta=1.0)
+    assert c[m] == pytest.approx(np.exp(-2.0)) and (c[~m] == 1).all()
 
 
 def test_frame_metrics_use_fixed_mask_and_split_reuse():
     gt = np.full((H, W, 3), 50, np.uint8)
     rgb = gt.copy()
     fixed = np.zeros((H, W), bool); fixed[:, :100] = True
-    own = np.zeros((H, W), bool); own[:, :40] = True      # 40 of 100 columns re-inpainted
-    rgb[:, :40] = 60                                       # fresh pixels wrong by 10
+    own = np.zeros((H, W), bool); own[:, :40] = True
+    rgb[:, :40] = 60
     m = frame_metrics(rgb, gt, fixed, own)
     assert m["reuse_fraction"] == pytest.approx(0.6)
     assert m["hole_reused_MAE"] == 0 and m["hole_fresh_MAE"] == pytest.approx(10)
     assert m["hole_MAE"] == pytest.approx(4)
-    assert m["visible_PSNR"] == float("inf")
+
+
+def test_rq1_stats_bins():
+    gt = np.zeros((H, W, 3), np.uint8)
+    rgb = gt.copy(); rgb[:, :10] = 30
+    fixed = np.zeros((H, W), bool); fixed[:, :20] = True
+    dist = np.tile(np.arange(W, dtype=np.float32), (H, 1))
+    age = np.full((H, W), -1, np.int16); age[:, :20] = 2; age[:, :5] = 0
+    diag = {"age": age, "count": age.copy(), "conf": np.where(age >= 1, 0.5, np.nan).astype(np.float32)}
+    stats, extra = run_tau_sweep.rq1_stats(rgb, gt, fixed, dist, diag)
+    d = stats["dist"]
+    assert sum(n for _, n in d) == fixed.sum()
+    assert d[0][0] / d[0][1] == pytest.approx(30)            # px 0-1: all wrong
+    assert stats["age"][0][1] == 5 * H                       # fresh
+    assert extra["spearman_dist_err"] < -0.5
 
 
 def test_flow_warping_error_zero_for_static_frames():
     rgb = texture(3)
-    region = np.ones((H, W), bool)
-    r = flow_warping_error(rgb, rgb, region, lambda a, b: np.zeros((H, W, 2), np.float32))
+    r = flow_warping_error(rgb, rgb, np.ones((H, W), bool), lambda a, b: np.zeros((H, W, 2), np.float32))
     assert r["flow_warp_mae"] == 0 and r["flow_valid_fraction"] > 0.99
 
 
@@ -178,26 +232,35 @@ def _write_sequence(root, world, name="re10k_test_d0.1"):
     return seq
 
 
-def test_sweep_runner_and_aggregator_end_to_end(world, tmp_path):
-    _write_sequence(tmp_path / "runs", world)
+def test_sweep_runner_analysis_end_to_end(world, tmp_path):
+    _write_sequence(tmp_path / "runs", world, "re10k_a_d0.1")
+    _write_sequence(tmp_path / "runs", world, "re10k_b_d0.1")
     out = tmp_path / "out"
     args = ["--input", str(tmp_path / "runs"), "--output", str(out), "--bands", "0.1",
-            "--seeds", "0", "--taus", "0.5", "--modes", "disc", "reproj", "--device", "cpu"]
+            "--seeds", "0", "--taus", "0.6", "--device", "cpu", "--no-save-frames"]
     jobs = run_tau_sweep.main(args + ["--list"])
-    labels = sorted(j[2]["label"] for j in jobs)
+    labels = sorted({j[2]["label"] for j in jobs})
     assert labels == sorted(["A_warp", "B_full", "C_selective", "D_reuse",
-                             "E_disc_tau0.50", "E_reproj_tau0.50"])
+                             "E_proposed_tau0.60", "E_boundary_tau0.60", "E_random_tau0.60"])
     run_tau_sweep.main(args + ["--shard", "0/2"])
     run_tau_sweep.main(args + ["--shard", "1/2"])
-    assert len(list(out.glob("*/*/seed0/frames.json"))) == 6
+    assert len(list(out.glob("*/*/seed0/frames.json"))) == 14
     summary = aggregate_sweep.main(["--output", str(out), "--y", "hole_PSNR"])
     by = {(s["label"], s["band"]): s for s in summary}
-    C, D = by[("C_selective", 0.1)], by[("D_reuse", 0.1)]
-    E = by[("E_disc_tau0.50", 0.1)]
+    C, D, E = by[("C_selective", 0.1)], by[("D_reuse", 0.1)], by[("E_proposed_tau0.60", 0.1)]
     assert D["reuse_fraction"] > E["reuse_fraction"] >= C["reuse_fraction"] == 0
     assert "temporal_mae_hole" in D and "hole_PSNR" in E
-    assert (out / "pareto_hole_PSNR.png").exists() and (out / "metrics.csv").exists()
+    assert (out / "pareto_hole_PSNR.png").exists() and (out / "reuse_vs_hole_PSNR.png").exists()
+    fr, br, sp = analyze_rq1.main(["--output", str(out)])
+    assert any(r["kind"] == "age" and r["label"] == "D_reuse" and r["n_pixels"] for r in br)
+    assert any(r["stat"] == "spearman_conf_err" and r["label"] == "D_reuse" for r in sp)
+    assert (out / "rq1_error_vs_dist.png").exists()
+    sens, nd, sweep, loco = analyze_rq3.main(["--output", str(out)])
+    assert {r["score"] for r in sens} >= {"proposed", "boundary", "random", "C_selective", "D_reuse"}
+    assert any(r["nondominated"] for r in nd) and len(sweep) == 11 and loco
+    assert (out / "rq3_sensitivity.png").exists()
     # resumable: a second run skips finished jobs
-    mtime = (out / "re10k_test_d0.1" / "D_reuse" / "seed0" / "frames.json").stat().st_mtime
+    f = out / "re10k_a_d0.1" / "D_reuse" / "seed0" / "frames.json"
+    mtime = f.stat().st_mtime
     run_tau_sweep.main(args)
-    assert (out / "re10k_test_d0.1" / "D_reuse" / "seed0" / "frames.json").stat().st_mtime == mtime
+    assert f.stat().st_mtime == mtime
