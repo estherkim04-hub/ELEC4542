@@ -16,6 +16,8 @@ Conditions (labels = output folder names):
     E_outside_tau<τ>      hole-type gate: c = exp(-d_out/32px), d_out = px outside the
                           source view (τ=1: reuse disocclusions only, border always fresh)
     E_random_outside_tau<τ>  random pixels, same number per frame as E_outside
+    E_random_region_tau<τ>   random hole REGIONS, same pixel count as E_outside (coverage-matched control)
+    E_border_only_tau<τ>     opposite rule: reuse what E_outside would not (border), re-inpaint the rest
     (suffix _nostored: gate only new points, not points already in the scene)
 E with tau=0 is D and with tau=inf is C, so those two are not run again.
 Each frame row also carries RQ1 statistics ("rq1": error binned by distance to
@@ -49,8 +51,8 @@ from dvid.pipeline import run_sequence  # noqa: E402
 from dvid.reuse import ReusePolicy, boundary_distance, outside_distance  # noqa: E402
 
 BASELINES = ("A_warp", "B_full", "C_selective", "D_reuse")
-MODES = ("proposed", "boundary", "random", "outside", "random_outside")
-OUTSIDE_MODES = ("outside", "random_outside")
+MODES = ("proposed", "boundary", "random", "outside", "random_outside", "random_region", "border_only")
+OUTSIDE_MODES = ("outside", "random_outside", "random_region", "border_only")
 DIST_BINS = [0, 2, 4, 8, 16, 32, 64, np.inf]           # px to estimated depth edge
 AGE_BINS = [0, 1, 2, 3, 4, 6, 9, 13, np.inf]          # 0 = inpainted this frame
 CONF_BINS = list(np.linspace(0, 1, 11))
@@ -181,7 +183,9 @@ def run_job(seq, seed, spec, out_root, opts, flow_fn=None):
     if spec["condition"] == "E_conf":
         score, ref = spec["score"], "proposed"
         if score in OUTSIDE_MODES:
-            score, ref = ("outside", "outside") if score == "outside" else ("random", "outside")
+            score, ref = {"outside": ("outside", "outside"), "random_outside": ("random", "outside"),
+                          "random_region": ("random_region", "outside"),
+                          "border_only": ("border_only", "outside")}[score]
         policy = ReusePolicy(tau=spec["tau"], score=score, ref=ref, gate_stored=spec["gate_stored"],
                              alpha=spec["alpha"], beta=spec["beta"], seed=seed)
     frames = run_sequence(scene, poses, spec["condition"], seed=seed, policy=policy)

@@ -34,6 +34,12 @@ d_out = px outside the source image after lifting p with its depth and projectin
 reuses border content up to 32·ln(1/τ) px outside. Modes: `outside` and its matched control `random_outside`
 (random pixels, same count per frame). RQ1 bins error by d_out (`rq1_error_vs_outside`).
 
+Scattered random pixels splat into far larger displayed coverage (2nd sweep: reuse 0.78 vs 0.36 for E-Outside τ=1),
+so two further controls (run with `--taus-outside 1.0`):
+- `random_region`: random hole regions (connected component × 32 px cell) with the same pixel count as E-Outside,
+  which keeps the displayed reuse ratio comparable;
+- `border_only`: the opposite rule, reusing border content and re-inpainting disocclusions.
+
 ## Ablations
 `E_proposed`, `E_boundary` (β = 0) and `E_random`. With matched selection (default) the ablations add/remove
 exactly as many pixels per frame as `E_proposed` at the same τ, choosing which ones by their own score.

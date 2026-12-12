@@ -189,6 +189,31 @@ def test_random_outside_matches_outside_count(world):
     assert rnd[first]["reuse"]["added"] == out[first]["reuse"]["added"]
 
 
+def test_random_regions_keep_exact_count_in_whole_cells():
+    from dvid.reuse import _random_regions
+    cands = np.zeros((H, W), bool); cands[100:300, 100:500] = True; cands[400:420, 600:700] = True
+    out = _random_regions(cands, 20000, 32, np.random.default_rng(0))
+    assert out.sum() == 20000 and not (out & ~cands).any()
+    # contiguous: far fewer boundary pixels than scattered random pixels of the same count
+    edge = lambda m: int((m ^ np.roll(m, 1, axis=1)).sum())
+    ys, xs = np.nonzero(cands)
+    idx = np.random.default_rng(0).choice(len(ys), 20000, replace=False)
+    scattered = np.zeros_like(cands); scattered[ys[idx], xs[idx]] = True
+    assert edge(out) < 0.1 * edge(scattered)
+
+
+def test_border_only_is_the_complement_of_outside(world):
+    _, _, src, _ = world
+    poses = [POSES[0], POSES[2]]   # frame 0 has no border content; frame 1 does
+    out = run_sequence(src, poses, "E_conf", seed=0, policy=ReusePolicy(tau=1.0, score="outside"))
+    bo = run_sequence(src, poses, "E_conf", seed=0, policy=ReusePolicy(tau=1.0, score="border_only", ref="outside"))
+    rr = run_sequence(src, poses, "E_conf", seed=0, policy=ReusePolicy(tau=1.0, score="random_region", ref="outside"))
+    o, b, r = out[1]["reuse"], bo[1]["reuse"], rr[1]["reuse"]
+    assert o["outside_candidates"] > 0
+    assert b["added"] == o["candidates"] - o["added"] and b["added"] > 0
+    assert r["added"] == o["added"]
+
+
 def test_boundary_error_uses_depth_edges_not_image_border():
     depth = np.full((H, W), 4.0, np.float32)
     depth[:, :300] = 2.0

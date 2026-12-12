@@ -97,7 +97,8 @@ python scripts/run_tau_sweep.py --input ~/elec4542_data/runs --output /tmp/x --s
 ```bash
 cd ~/ELEC4542 && git pull                  # E-Outside가 들어간 최신 코드
 sbatch scripts/cluster/sweep.slurm         # 1단계(기본값): C, D, E-Proposed×4, E-Outside×4, E-Random(Outside 개수 매칭)×4
-MODES="boundary random" sbatch scripts/cluster/sweep.slurm   # 2단계: Proposed 점수의 ablation (시간 남으면)
+MODES="random_region border_only" TAUS_OUTSIDE=1.0 sbatch scripts/cluster/sweep.slurm   # 2단계: E-Outside의 공정한 대조군 (픽셀 비율 매칭 랜덤 영역, border만 재사용)
+MODES="boundary random" sbatch scripts/cluster/sweep.slurm   # (선택) Proposed 점수의 ablation
 SEEDS="1 2" sbatch scripts/cluster/sweep.slurm               # 3단계: seed 1, 2 (시간 남으면)
 ```
 세 개를 한꺼번에 제출해도 돼. 순서대로 대기열에 들어가.

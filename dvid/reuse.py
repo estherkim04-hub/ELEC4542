@@ -46,6 +46,15 @@ disocclusions and re-inpaints all border content every frame; smaller tau
 also reuses border content up to out_scale * ln(1/tau) px outside. The source
 camera never moves, so c_out is fixed per point and the stored-point gate has
 nothing to re-decide. Use score="random", ref="outside" for its matched control.
+
+Controls for the outside score (ref="outside"):
+  random_region  random candidate REGIONS (connected hole components cut into
+                 tile x tile px cells) until the same number of pixels as the
+                 reference is kept. Unlike scattered random pixels, which splat
+                 into much larger displayed coverage, this keeps the displayed
+                 reuse ratio comparable.
+  border_only    the opposite rule: reuse exactly the candidates the reference
+                 would NOT reuse (border content), re-inpaint disocclusions.
 """
 from dataclasses import dataclass
 
@@ -57,7 +66,7 @@ from .geometry import (NEAR, append_points, depth_edges, fill_background_depth, 
 from .inpainting import inpaint, selective_composite
 from .types import Scene
 
-SCORES = ("proposed", "boundary", "random", "outside")
+SCORES = ("proposed", "boundary", "random", "outside", "random_region", "border_only")
 REFS = ("proposed", "outside")
 
 
@@ -76,6 +85,7 @@ class ReusePolicy:
     seed: int = 0
     ref: str = "proposed"
     out_scale_px: float = 32.0
+    tile_px: int = 32
 
     def __post_init__(self):
         if self.score not in SCORES:
@@ -181,7 +191,11 @@ def _select(cands, c_prop, e_b, policy, rng):
         return passed
     if policy.score == "boundary" and not policy.matched:
         return cands & (confidence(e_b, 0.0, policy.alpha, 0.0) >= policy.tau)
+    if policy.score == "border_only":
+        return cands & ~passed
     n = int(passed.sum())
+    if policy.score == "random_region":
+        return _random_regions(cands, n, policy.tile_px, rng)
     ys, xs = np.nonzero(cands)
     if policy.score == "boundary":
         key = e_b[ys, xs] + 1e-6 * rng.random(len(ys))  # lower e_b = more trusted
@@ -190,6 +204,27 @@ def _select(cands, c_prop, e_b, policy, rng):
     order = np.argsort(key, kind="stable")[:n]
     out = np.zeros_like(cands)
     out[ys[order], xs[order]] = True
+    return out
+
+
+def _random_regions(cands, n, tile, rng):
+    """Keep random regions (component x tile cells) of `cands` until >= n pixels;
+    the last region is trimmed so exactly n pixels are kept."""
+    import cv2
+    out = np.zeros_like(cands)
+    if n <= 0:
+        return out
+    _, comp = cv2.connectedComponents(cands.astype(np.uint8), connectivity=8)
+    yy, xx = np.mgrid[0:H, 0:W]
+    cell = (yy // tile) * ((W + tile - 1) // tile) + (xx // tile)
+    key = comp.astype(np.int64) * (cell.max() + 1) + cell
+    ys, xs = np.nonzero(cands)
+    regions, inv = np.unique(key[ys, xs], return_inverse=True)
+    order = rng.permutation(len(regions))
+    rank = np.empty(len(regions), np.int64)
+    rank[order] = np.arange(len(regions))
+    px_order = np.argsort(rank[inv], kind="stable")[:n]   # whole regions first, in random order
+    out[ys[px_order], xs[px_order]] = True
     return out
 
 
