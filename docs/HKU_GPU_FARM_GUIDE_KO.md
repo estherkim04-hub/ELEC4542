@@ -113,6 +113,18 @@ SEEDS="1 2" sbatch scripts/cluster/sweep.slurm               # 3단계: seed 1, 
 
 시퀀스 15개, 프레임은 시퀀스당 24개로 잡았어. LPIPS/RAFT 계산 시간은 따로 더해.
 
+### 6-2. 분석 논문용 추가 실험 (5클립 결과 이후)
+```bash
+cd ~/ELEC4542 && git pull
+MODES=fraction sbatch scripts/cluster/sweep.slurm            # 재사용 비율 스윕: 매 프레임 후보의 25/50/75%를 랜덤 영역으로 다시 인페인팅 (seed 0, 약 1시간)
+FLOW_CONDITIONS="C_selective D_reuse E_outside_tau1.00 E_proposed_tau0.20 E_random_region_tau1.00 E_border_only_tau1.00" \
+  sbatch scripts/cluster/flow_posthoc.slurm                  # 저장된 프레임으로 RAFT flow 일관성 지표 (재인페인팅 없음, 30분 이내)
+```
+fraction 스윕이 끝난 뒤 `FLOW_CONDITIONS`에 `E_fraction_tau0.25 E_fraction_tau0.50 E_fraction_tau0.75`를 넣어서 한 번 더 돌리면, 그 조건들의 flow 값도 나와.
+RAFT 가중치 다운로드에 실패하면 게이트웨이에서 먼저 받아둬:
+`python -c "from torchvision.models.optical_flow import raft_large, Raft_Large_Weights as W; raft_large(weights=W.DEFAULT)"` (conda env `dvid` 활성화 후).
+끝나면 `bash scripts/cluster/aggregate.sh`로 묶어. `posthoc_flow*.csv`도 tgz에 같이 들어가.
+
 진행 상황 보기:
 ```bash
 squeue -u $USER                          # 대기/실행 중인 작업

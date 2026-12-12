@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import aggregate_sweep  # noqa: E402
 import analyze_rq1  # noqa: E402
 import analyze_rq3  # noqa: E402
+import posthoc_metrics  # noqa: E402
 import run_tau_sweep  # noqa: E402
 
 F = 0.8 * W
@@ -168,7 +169,6 @@ def test_outside_distance():
 
 def test_outside_gate_tau1_reuses_only_disocclusions(world):
     _, _, src, _ = world
-    T = POSES[1]
     frames = run_sequence(src, POSES[:2], "E_conf", seed=0, policy=ReusePolicy(tau=1.0, score="outside"))
     r = frames[1]["reuse"]
     assert r["outside_candidates"] > 0               # border content existed ...
@@ -212,6 +212,34 @@ def test_border_only_is_the_complement_of_outside(world):
     assert o["outside_candidates"] > 0
     assert b["added"] == o["candidates"] - o["added"] and b["added"] > 0
     assert r["added"] == o["added"]
+
+
+def test_fraction_mode_keeps_share_of_candidates(world):
+    _, _, src, _ = world
+    poses = [POSES[0], POSES[2]]
+    D = run_sequence(src, poses, "E_conf", seed=0, policy=ReusePolicy(tau=0.0, score="random_region", ref="fraction"))
+    half = run_sequence(src, poses, "E_conf", seed=0, policy=ReusePolicy(tau=0.5, score="random_region", ref="fraction"))
+    none = run_sequence(src, poses, "E_conf", seed=0, policy=ReusePolicy(tau=1.0, score="random_region", ref="fraction"))
+    c = half[0]["reuse"]["candidates"]
+    assert half[0]["reuse"]["added"] == round(0.5 * c)
+    assert none[1]["reuse"]["added"] == 0 and D[1]["reuse"]["gated"] == 0
+
+
+def test_posthoc_flow_on_saved_frames(world, tmp_path):
+    import argparse
+    _write_sequence(tmp_path / "runs", world, "re10k_a_d0.1")
+    out = tmp_path / "out"
+    run_tau_sweep.main(["--input", str(tmp_path / "runs"), "--output", str(out), "--bands", "0.1",
+                        "--seeds", "0", "--baselines", "C_selective", "D_reuse", "--modes", "fraction",
+                        "--taus-fraction", "0.5", "--device", "cpu"])
+    a = argparse.Namespace(input=tmp_path / "runs", results=out, out=out / "posthoc.csv", gt=False,
+                           lpips=False, conditions=None, device="cpu")
+    rows, summary = posthoc_metrics.run(a, lambda x, y: np.zeros((H, W, 2), np.float32))
+    conds = {r["condition"] for r in rows}
+    assert conds == {"C_selective", "D_reuse", "E_fraction_tau0.50"}
+    assert all("flow_warp_mae_hole" in r for r in rows)
+    assert (out / "posthoc_summary.csv").exists()
+    assert any(s["band"] == "all" and s["condition"] == "D_reuse" for s in summary)
 
 
 def test_boundary_error_uses_depth_edges_not_image_border():

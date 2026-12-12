@@ -8,6 +8,7 @@ SEEDS=${SEEDS:-"0"}                              # stage 3: SEEDS="1 2"
 BASELINES=${BASELINES:-"C_selective D_reuse"}   # add B_full / A_warp if the paper needs them
 TAUS=${TAUS:-"0.2 0.4 0.6 0.8"}
 TAUS_OUTSIDE=${TAUS_OUTSIDE:-"0.1 0.3 0.6 1.0"}  # for outside / random_outside (1.0 = disocclusions only)
+TAUS_FRACTION=${TAUS_FRACTION:-"0.25 0.5 0.75"} # for fraction: share re-inpainted each frame (reuse-ratio sweep)
 MODES=${MODES:-"proposed outside random_outside"}  # + "boundary random" for the proposed-score ablations
 EXTRA=${EXTRA:-"--lpips --flow"}                 # drop --flow if RAFT weights can't be downloaded
 CONDA_ENV=${CONDA_ENV:-dvid}
@@ -18,7 +19,7 @@ export TORCH_HOME=${TORCH_HOME:-$HOME/.cache/torch}
 
 sweep_args() {
   local a=(--input "$DATA" --output "$OUT" --bands $BANDS --seeds $SEEDS --baselines $BASELINES
-           --taus $TAUS --taus-outside $TAUS_OUTSIDE --modes $MODES $EXTRA)
+           --taus $TAUS --taus-outside $TAUS_OUTSIDE --taus-fraction $TAUS_FRACTION --modes $MODES $EXTRA)
   [[ -n "$BORDER" ]] && a+=(--border "$BORDER")
   printf '%s\n' "${a[@]}"
 }

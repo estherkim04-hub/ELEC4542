@@ -18,6 +18,7 @@ Conditions (labels = output folder names):
     E_random_outside_tau<τ>  random pixels, same number per frame as E_outside
     E_random_region_tau<τ>   random hole REGIONS, same pixel count as E_outside (coverage-matched control)
     E_border_only_tau<τ>     opposite rule: reuse what E_outside would not (border), re-inpaint the rest
+    E_fraction_tau<τ>        reuse-ratio sweep: keep a random (1-τ) share of candidates, in regions
     (suffix _nostored: gate only new points, not points already in the scene)
 E with tau=0 is D and with tau=inf is C, so those two are not run again.
 Each frame row also carries RQ1 statistics ("rq1": error binned by distance to
@@ -51,7 +52,8 @@ from dvid.pipeline import run_sequence  # noqa: E402
 from dvid.reuse import ReusePolicy, boundary_distance, outside_distance  # noqa: E402
 
 BASELINES = ("A_warp", "B_full", "C_selective", "D_reuse")
-MODES = ("proposed", "boundary", "random", "outside", "random_outside", "random_region", "border_only")
+MODES = ("proposed", "boundary", "random", "outside", "random_outside", "random_region", "border_only",
+         "fraction")
 OUTSIDE_MODES = ("outside", "random_outside", "random_region", "border_only")
 DIST_BINS = [0, 2, 4, 8, 16, 32, 64, np.inf]           # px to estimated depth edge
 AGE_BINS = [0, 1, 2, 3, 4, 6, 9, 13, np.inf]          # 0 = inpainted this frame
@@ -86,11 +88,11 @@ def find_sequences(root, bands=None):
 
 
 def condition_specs(baselines, taus, modes, gate_stored=True, alpha=4.0, beta=1.0,
-                    taus_outside=(0.1, 0.3, 0.6, 1.0)):
+                    taus_outside=(0.1, 0.3, 0.6, 1.0), taus_fraction=(0.25, 0.5, 0.75)):
     specs = [dict(label=c, condition=c) for c in baselines]
     suffix = "" if gate_stored else "_nostored"
     for m in modes:
-        for tau in (taus_outside if m in OUTSIDE_MODES else taus):
+        for tau in (taus_outside if m in OUTSIDE_MODES else taus_fraction if m == "fraction" else taus):
             if tau <= 0 or np.isinf(tau):
                 continue  # == D / == C
             specs.append(dict(label=f"E_{m}_tau{tau:.2f}{suffix}", condition="E_conf",
@@ -185,7 +187,9 @@ def run_job(seq, seed, spec, out_root, opts, flow_fn=None):
         if score in OUTSIDE_MODES:
             score, ref = {"outside": ("outside", "outside"), "random_outside": ("random", "outside"),
                           "random_region": ("random_region", "outside"),
-                          "border_only": ("border_only", "outside")}[score]
+                          "border_only": ("border_only", "outside")}.get(score, (score, ref))
+        if spec["score"] == "fraction":
+            score, ref = "random_region", "fraction"
         policy = ReusePolicy(tau=spec["tau"], score=score, ref=ref, gate_stored=spec["gate_stored"],
                              alpha=spec["alpha"], beta=spec["beta"], seed=seed)
     frames = run_sequence(scene, poses, spec["condition"], seed=seed, policy=policy)
@@ -280,6 +284,8 @@ def main(argv=None):
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--baselines", nargs="*", default=list(BASELINES), choices=BASELINES)
     p.add_argument("--taus", type=float, nargs="*", default=[0.2, 0.4, 0.6, 0.8])
+    p.add_argument("--taus-fraction", type=float, nargs="*", default=[0.25, 0.5, 0.75],
+                   help="τ for the fraction mode: share of candidates re-inpainted each frame")
     p.add_argument("--taus-outside", type=float, nargs="*", default=[0.1, 0.3, 0.6, 1.0],
                    help="τ for the outside / random_outside modes (1.0 = disocclusions only)")
     p.add_argument("--modes", nargs="*", default=["proposed", "boundary", "random"], choices=list(MODES),
@@ -308,7 +314,7 @@ def main(argv=None):
         seqs = seqs[:opts.limit_sequences]
     jobs = make_jobs(seqs, opts.seeds, condition_specs(opts.baselines, opts.taus, opts.modes,
                                                        not opts.no_gate_stored, opts.alpha, opts.beta,
-                                                       opts.taus_outside))
+                                                       opts.taus_outside, opts.taus_fraction))
     i, n = parse_shard(opts.shard)
     mine = jobs[i::n]
     if opts.list:

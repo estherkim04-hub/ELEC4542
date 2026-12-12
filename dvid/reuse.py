@@ -55,6 +55,11 @@ Controls for the outside score (ref="outside"):
                  reuse ratio comparable.
   border_only    the opposite rule: reuse exactly the candidates the reference
                  would NOT reuse (border content), re-inpaint disocclusions.
+
+Reuse-ratio sweep (ref="fraction", score="random_region"): every frame keeps a
+random (1 - tau) share of the candidate pixels, in whole regions; tau=0 == D.
+Traces the C-D trade-off as a function of HOW MUCH is reused, independent of
+which pixels.
 """
 from dataclasses import dataclass
 
@@ -67,7 +72,7 @@ from .inpainting import inpaint, selective_composite
 from .types import Scene
 
 SCORES = ("proposed", "boundary", "random", "outside", "random_region", "border_only")
-REFS = ("proposed", "outside")
+REFS = ("proposed", "outside", "fraction")
 
 
 @dataclass
@@ -194,6 +199,8 @@ def _select(cands, c_prop, e_b, policy, rng):
     if policy.score == "border_only":
         return cands & ~passed
     n = int(passed.sum())
+    if policy.ref == "fraction":
+        n = int(round((1.0 - min(policy.tau, 1.0)) * cands.sum()))
     if policy.score == "random_region":
         return _random_regions(cands, n, policy.tile_px, rng)
     ys, xs = np.nonzero(cands)
@@ -251,7 +258,7 @@ def run_reuse(scene, poses, seed=0, policy=None, timer=None):
 
         # (1) gate stored inpainted points in the current view
         reused_px = (index >= n_src)
-        if policy.active and policy.gate_stored and policy.ref != "outside" and reused_px.any():
+        if policy.active and policy.gate_stored and policy.ref == "proposed" and reused_px.any():
             e_b = boundary_error(depth, policy.edge_thresh, policy.scale_px)
             er = np.zeros((H, W), np.float32)
             er[reused_px] = e_rep[index[reused_px] - n_src]
@@ -309,7 +316,9 @@ def run_reuse(scene, poses, seed=0, policy=None, timer=None):
                 else:
                     comb = np.where(holes, new_depth, depth).astype(np.float32)
                     e_b = boundary_error(comb, policy.edge_thresh, policy.scale_px)
-                    if policy.ref == "outside":
+                    if policy.ref == "fraction":
+                        c_ref = np.zeros((H, W), np.float32)   # unused: count set by tau
+                    elif policy.ref == "outside":
                         d_out = outside_distance(new_depth, cands, T, scene.K)
                         c_ref = np.exp(-d_out / policy.out_scale_px).astype(np.float32)
                         stats["outside_candidates"] = int((cands & (d_out > 0)).sum())
