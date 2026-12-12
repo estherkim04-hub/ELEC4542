@@ -113,17 +113,30 @@ SEEDS="1 2" sbatch scripts/cluster/sweep.slurm               # 3단계: seed 1, 
 
 시퀀스 15개, 프레임은 시퀀스당 24개로 잡았어. LPIPS/RAFT 계산 시간은 따로 더해.
 
-### 6-2. 분석 논문용 추가 실험 (5클립 결과 이후)
+### 6-2. 마지막 실험 (12/14까지 끝내기)
+게이트웨이에서 순서대로 실행해. conda env부터 켜고 시작해: `source ~/miniconda3/etc/profile.d/conda.sh && conda activate dvid`
+
 ```bash
-cd ~/ELEC4542 && git pull
-MODES=fraction sbatch scripts/cluster/sweep.slurm            # 재사용 비율 스윕: 매 프레임 후보의 25/50/75%를 랜덤 영역으로 다시 인페인팅 (seed 0, 약 1시간)
-FLOW_CONDITIONS="C_selective D_reuse E_outside_tau1.00 E_proposed_tau0.20 E_random_region_tau1.00 E_border_only_tau1.00" \
-  sbatch scripts/cluster/flow_posthoc.slurm                  # 저장된 프레임으로 RAFT flow 일관성 지표 (재인페인팅 없음, 30분 이내)
+cd ~/ELEC4542 && git pull        # safety checker 끔 + 검은 프레임 검사 + 영역별 지표
+
+# (1) 검은 프레임 검사 → 문제 있는 run만 _quarantine_black/로 옮김 (CPU, 몇 분)
+python scripts/check_black_frames.py --results ~/elec4542_data/sweep_results --quarantine
+
+# (2) 옮겨진 run 다시 생성 (5클립 실험과 같은 설정; 끝난 run은 건너뜀)
+MODES="proposed outside random_region border_only" TAUS=0.2 TAUS_OUTSIDE=1.0 SEEDS="0 1 2" \
+  sbatch scripts/cluster/sweep.slurm
+
+# (3) 재사용 비율 스윕 (seed 0 먼저, 약 40분. 시간 남으면 SEEDS="1 2"로 한 번 더)
+MODES=fraction SEEDS=0 sbatch scripts/cluster/sweep.slurm
 ```
-fraction 스윕이 끝난 뒤 `FLOW_CONDITIONS`에 `E_fraction_tau0.25 E_fraction_tau0.50 E_fraction_tau0.75`를 넣어서 한 번 더 돌리면, 그 조건들의 flow 값도 나와.
+(2), (3)이 다 끝나면(`squeue -u $USER`가 비면):
+```bash
+python scripts/check_black_frames.py --results ~/elec4542_data/sweep_results   # 0개인지 확인
+sbatch scripts/cluster/flow_posthoc.slurm      # RAFT flow + border/disocclusion temporal MAE (재인페인팅 없음)
+```
+flow 작업까지 끝나면 `bash scripts/cluster/aggregate.sh`. `posthoc_flow*.csv`랑 `black_frames.csv`도 tgz에 같이 들어가.
 RAFT 가중치 다운로드에 실패하면 게이트웨이에서 먼저 받아둬:
-`python -c "from torchvision.models.optical_flow import raft_large, Raft_Large_Weights as W; raft_large(weights=W.DEFAULT)"` (conda env `dvid` 활성화 후).
-끝나면 `bash scripts/cluster/aggregate.sh`로 묶어. `posthoc_flow*.csv`도 tgz에 같이 들어가.
+`python -c "from torchvision.models.optical_flow import raft_large, Raft_Large_Weights as W; raft_large(weights=W.DEFAULT)"`
 
 진행 상황 보기:
 ```bash

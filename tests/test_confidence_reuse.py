@@ -24,6 +24,7 @@ import aggregate_sweep  # noqa: E402
 import analyze_rq1  # noqa: E402
 import analyze_rq3  # noqa: E402
 import posthoc_metrics  # noqa: E402
+import check_black_frames  # noqa: E402
 import run_tau_sweep  # noqa: E402
 
 F = 0.8 * W
@@ -232,12 +233,30 @@ def test_posthoc_flow_on_saved_frames(world, tmp_path):
     run_tau_sweep.main(["--input", str(tmp_path / "runs"), "--output", str(out), "--bands", "0.1",
                         "--seeds", "0", "--baselines", "C_selective", "D_reuse", "--modes", "fraction",
                         "--taus-fraction", "0.5", "--device", "cpu"])
+    a_dir = tmp_path / "runs" / "re10k_a_d0.1" / "A_warp" / "seed0"
+    for k in range(len(POSES)):   # border = right half of each hole (stand-in for split_holes.py)
+        hole = np.asarray(Image.open(a_dir / f"hole_{k:04d}.png")) > 127
+        b = hole.copy(); b[:, : W // 2] = False
+        Image.fromarray(b.astype(np.uint8) * 255).save(a_dir / f"border_{k:04d}.png")
     a = argparse.Namespace(input=tmp_path / "runs", results=out, out=out / "posthoc.csv", gt=False,
-                           lpips=False, conditions=None, device="cpu")
+                           lpips=False, conditions=None, device="cpu", temporal_regions=True)
     rows, summary = posthoc_metrics.run(a, lambda x, y: np.zeros((H, W, 2), np.float32))
     conds = {r["condition"] for r in rows}
     assert conds == {"C_selective", "D_reuse", "E_fraction_tau0.50"}
     assert all("flow_warp_mae_hole" in r for r in rows)
+    assert any(np.isfinite(r.get("temporal_mae_border", np.nan)) for r in rows)
+    assert all("temporal_mae_disocclusion" in r for r in rows)
+    # black-frame scan: no black fills, then plant one and quarantine its run
+    _, runs = check_black_frames.main(["--results", str(out)])
+    assert runs == []
+    d = out / "re10k_a_d0.1" / "D_reuse" / "seed0"
+    k = next(i for i in range(1, len(POSES)) if (np.asarray(Image.open(d / f"hole_{i:04d}.png")) > 127).sum() > 200)
+    f = np.asarray(Image.open(d / f"frame_{k:04d}.png")).copy()
+    f[np.asarray(Image.open(d / f"hole_{k:04d}.png")) > 127] = 0
+    Image.fromarray(f).save(d / f"frame_{k:04d}.png")
+    rows_b, runs = check_black_frames.main(["--results", str(out), "--quarantine"])
+    assert runs == [str(d)] and not d.exists()
+    assert (out / "_quarantine_black" / "re10k_a_d0.1" / "D_reuse" / "seed0" / "frames.json").exists()
     assert (out / "posthoc_summary.csv").exists()
     assert any(s["band"] == "all" and s["condition"] == "D_reuse" for s in summary)
 

@@ -8,6 +8,8 @@ Works on any <results>/<seq>/<condition>/seed<k>/frame_XXXX.png tree, e.g. the
                      consecutive output frames, on A's hole mask and on the whole frame.
                      Independent of the background-depth correspondence used by
                      temporal_mae_*, which can favour static reused content.
+  --temporal-regions temporal MAE (same correspondence field as the sweep) split into
+                     border / disocclusion holes (needs border_XXXX.png from split_holes.py)
 
     python scripts/posthoc_metrics.py --input runs --results sweep_results \
         --out sweep_results/posthoc_flow.csv --flow --no-gt --device cuda
@@ -21,16 +23,24 @@ import os
 import sys
 from pathlib import Path
 
+import json
+
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from dvid.contracts import H, W  # noqa: E402
-from dvid.evaluation import flow_warping_error, frame_metrics  # noqa: E402
+from dvid.evaluation import flow_warping_error, frame_metrics, temporal_reprojection_error  # noqa: E402
+from dvid.geometry import fill_background_depth  # noqa: E402
 from run_tau_sweep import read_mask, read_rgb  # noqa: E402
 
 
 def score_sequence(seed_dir, seq, opts, flow_fn):
     rows, prev = [], None
+    a_dir = seq / "A_warp" / "seed0"
+    cams = None
+    if getattr(opts, "temporal_regions", False):
+        c = json.loads((a_dir / "poses.json").read_text())
+        cams = (np.asarray(c["K"], np.float64), [np.asarray(T, np.float64) for T in c["poses"]])
     for frame_p in sorted(seed_dir.glob("frame_*.png")):
         k = int(frame_p.stem.split("_")[1])
         fixed_p = seq / "A_warp" / "seed0" / f"hole_{k:04d}.png"
@@ -53,7 +63,21 @@ def score_sequence(seed_dir, seq, opts, flow_fn):
                 r = flow_warping_error(prev[1], rgb, region, flow_fn)
                 row[f"flow_warp_mae_{name}"] = r["flow_warp_mae"]
                 row[f"flow_valid_fraction_{name}"] = r["flow_valid_fraction"]
-        prev = (k, rgb)
+        if cams is not None:
+            dp, bp = a_dir / f"depth_{k:04d}.npy", a_dir / f"border_{k:04d}.png"
+            corr = fill_background_depth(np.load(dp).astype(np.float32), fixed) if dp.exists() else None
+            border = read_mask(bp) & fixed if bp.exists() else None
+            if prev is not None and prev[0] == k - 1 and corr is not None and prev[2] is not None \
+                    and prev[3] is not None:
+                K, poses = cams
+                pb, pf = prev[3], prev[4]
+                for name, region in (("border", pb), ("disocclusion", pf & ~pb), ("hole", pf)):
+                    r = temporal_reprojection_error(prev[1], rgb, prev[2], corr, K, poses[k - 1], poses[k], region)
+                    row[f"temporal_mae_{name}"] = r["temporal_mae"]
+                    row[f"temporal_match_fraction_{name}"] = r["match_fraction"]
+            prev = (k, rgb, corr, border, fixed)
+        else:
+            prev = (k, rgb)
         if len(row) > 5:
             rows.append(row)
     return rows
@@ -106,6 +130,7 @@ def main(argv=None):
     p.add_argument("--gt", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--lpips", action="store_true")
     p.add_argument("--flow", action="store_true")
+    p.add_argument("--temporal-regions", action="store_true")
     p.add_argument("--conditions", nargs="*", default=None, help="only these condition folders")
     p.add_argument("--device", default="cpu")
     a = p.parse_args(argv)

@@ -35,7 +35,15 @@ def load_model(model_id=None):
     if _PIPE is None or model_id != _PIPE_MODEL:
         from diffusers import StableDiffusionInpaintPipeline, StableDiffusionXLInpaintPipeline
         cls = StableDiffusionXLInpaintPipeline if "sdxl" in model_id.lower() else StableDiffusionInpaintPipeline
-        _PIPE = cls.from_pretrained(model_id, torch_dtype=torch.float16)
+        # The SD safety checker replaces "flagged" outputs with an all-black image.
+        # It fires on ordinary interiors (false positives) and a black fill then
+        # poisons the metrics and, under reuse, every later frame. Disabled for
+        # this research pipeline; set DVID_SAFETY_CHECKER=1 to keep it.
+        kw = {} if os.getenv("DVID_SAFETY_CHECKER", "0") == "1" else \
+            {"safety_checker": None, "requires_safety_checker": False}
+        if "sdxl" in model_id.lower():
+            kw = {}  # SDXL inpainting ships without a safety checker
+        _PIPE = cls.from_pretrained(model_id, torch_dtype=torch.float16, **kw)
         # Offload saves memory on small (Colab) GPUs but is slow; on a cluster
         # GPU with >= 12 GB set DVID_CPU_OFFLOAD=0 to keep the model on the GPU.
         if os.getenv("DVID_CPU_OFFLOAD", "1") == "1":
@@ -73,6 +81,9 @@ def inpaint(warped_rgb, hole_mask, seed=0):
                 generator=generator,
             ).images[0]
         raw = np.asarray(result.convert("RGB"), dtype=np.uint8)
+        if raw[hole_mask].max() <= 2:
+            import warnings
+            warnings.warn("inpainting returned a black hole fill (safety checker?)", RuntimeWarning)
     check_rgb(raw, "raw_inpainted_rgb")
     return raw
 
