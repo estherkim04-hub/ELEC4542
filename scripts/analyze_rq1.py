@@ -21,11 +21,12 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(__file__))
 from aggregate_sweep import GRID, INK, INK2, load_rows  # noqa: E402
-from run_tau_sweep import AGE_BINS, CONF_BINS, DIST_BINS  # noqa: E402
+from run_tau_sweep import AGE_BINS, CONF_BINS, DIST_BINS, OUT_BINS  # noqa: E402
 
-BINS = {"dist": DIST_BINS, "age": AGE_BINS, "count": AGE_BINS, "conf": CONF_BINS}
+BINS = {"dist": DIST_BINS, "age": AGE_BINS, "count": AGE_BINS, "conf": CONF_BINS, "outside": OUT_BINS}
 XLABEL = {"dist": "distance to estimated depth edge (px)", "age": "age of reused content (frames; 0 = fresh)",
-          "count": "times the content was displayed (0 = fresh)", "conf": "confidence c(p)"}
+          "count": "times the content was displayed (0 = fresh)", "conf": "confidence c(p)",
+          "outside": "px outside the source view (0 = disocclusion)"}
 PALETTE = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17"]
 
 
@@ -33,6 +34,8 @@ def _bin_label(edges, i):
     lo, hi = edges[i], edges[i + 1]
     if np.isinf(hi):
         return f">={lo:g}"
+    if lo == 0 and hi < 1:
+        return "0"
     return f"{lo:g}" if hi - lo == 1 and float(lo).is_integer() else f"{lo:g}-{hi:g}"
 
 
@@ -140,7 +143,8 @@ def main(argv=None):
     a = p.parse_args(argv)
     rows = load_rows(a.output)
     labels = a.labels or sorted({r["label"] for r in rows
-                                 if r["label"] in ("C_selective", "D_reuse") or r["label"].startswith("E_proposed")})
+                                 if r["label"] in ("C_selective", "D_reuse") or r["label"].startswith("E_proposed")
+                                 or r["label"].startswith("E_outside")})
     fr, br, sp = by_frame(rows), pooled_bins(rows), spearman_table(rows)
     write_csv(a.output / "rq1_by_frame.csv", fr)
     write_csv(a.output / "rq1_bins.csv", br)

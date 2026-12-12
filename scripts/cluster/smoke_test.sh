@@ -9,7 +9,7 @@ source scripts/cluster/config.sh
 activate
 SMOKE=${OUT}_smoke
 python scripts/run_tau_sweep.py --input "$DATA" --output "$SMOKE" --bands $BANDS --seeds 0 \
-    --baselines C_selective D_reuse --taus 0.6 --modes proposed --lpips --limit-sequences 1 --overwrite
+    --baselines C_selective D_reuse --taus 0.6 --taus-outside 1.0 --modes proposed outside --lpips --limit-sequences 1 --overwrite
 python scripts/aggregate_sweep.py --output "$SMOKE"
 python - "$SMOKE" <<'PY'
 import json, sys, glob

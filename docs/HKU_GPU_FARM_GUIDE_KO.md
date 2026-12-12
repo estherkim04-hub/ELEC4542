@@ -92,22 +92,25 @@ python scripts/run_tau_sweep.py --input ~/elec4542_data/runs --output /tmp/x --s
 ```
 
 ## 6. 본 실험 (게이트웨이에서 제출)
-한 사람당 GPU는 **동시에 최대 2장**이야. 스크립트가 4개 작업으로 나눠서 2개씩 돌려. 단계별로 제출하면 중요한 결과부터 나와.
+한 사람당 GPU는 **동시에 최대 2장**이야. 스크립트가 작업을 4개로 나눠서 2개씩 돌려.
+**클립 5개 × 밴드 3개(d0.2 포함)를 전부 `~/elec4542_data/runs`에 올린 뒤에** 제출해. 이미 끝난 run(1차 스윕의 주방 클립 C/D/E_proposed)은 건너뛰어.
 ```bash
-cd ~/ELEC4542
-MODES=proposed               sbatch scripts/cluster/sweep.slurm   # 1단계: C, D, E-Proposed τ 4개 (RQ1–3 본 결과)
-MODES="boundary random"      sbatch scripts/cluster/sweep.slurm   # 2단계: Ablation
-SEEDS="1 2"                  sbatch scripts/cluster/sweep.slurm   # 3단계: seed 1, 2 (시간이 남으면)
+cd ~/ELEC4542 && git pull                  # E-Outside가 들어간 최신 코드
+sbatch scripts/cluster/sweep.slurm         # 1단계(기본값): C, D, E-Proposed×4, E-Outside×4, E-Random(Outside 개수 매칭)×4
+MODES="boundary random" sbatch scripts/cluster/sweep.slurm   # 2단계: Proposed 점수의 ablation (시간 남으면)
+SEEDS="1 2" sbatch scripts/cluster/sweep.slurm               # 3단계: seed 1, 2 (시간 남으면)
 ```
-세 개를 한꺼번에 제출해도 돼. 차례대로 대기열에 들어가. 2단계도 C·D가 기본으로 들어 있는데, 이미 끝난 run은 건너뛰니까 시간이 더 들지 않아.
+세 개를 한꺼번에 제출해도 돼. 순서대로 대기열에 들어가.
 
-| 단계 | 조건 수 | 인페인팅 프레임(추정) | 실제 시간, GPU 2장 (5 s/frame 가정) | 13.4 s/frame일 때 |
-|---|---|---|---|---|
-| 1 | C, D, E×4 = 6 | 약 1,700 | 약 1.5–2시간 | 약 4–5시간 |
-| 2 | E-Boundary×4 + E-Random×4 = 8 | 약 2,300 | 약 2–2.5시간 | 약 5–6시간 |
-| 3 | (1+2) × seed 2개 | 약 8,000 | 약 6–7시간 | 약 15시간 이상 |
+1차 스윕 로그를 보면 인페인팅이 **프레임당 약 2.1초**, 렌더링이랑 장면 업데이트가 0.4~0.8초 걸렸어. 이 값으로 계산한 시간이야.
 
-프레임 수는 시퀀스당 평균 19개로 잡았어(실제 9~25개). D/E의 렌더링 시간도 조금 더 들어가. 정확한 값은 5단계 측정치로 다시 계산해.
+| 단계 | 조건 수 | 인페인팅 프레임(추정) | 실제 시간 (GPU 2장) |
+|---|---|---|---|
+| 1 | 14 | 약 5,000 | 약 2–3시간 |
+| 2 | 8 | 약 2,900 | 약 1–1.5시간 |
+| 3 | (1+2) × seed 2개 | 약 16,000 | 약 7–9시간 |
+
+시퀀스 15개, 프레임은 시퀀스당 24개로 잡았어. LPIPS/RAFT 계산 시간은 따로 더해.
 
 진행 상황 보기:
 ```bash
@@ -135,8 +138,8 @@ tar xzf sweep_summary.tgz -C sweep_summary
 ## 결과 파일 ↔ RQ
 | RQ | 파일 |
 |---|---|
-| RQ1 오차 분석 | `rq1_hole_mae_by_frame`, `rq1_error_vs_age`, `rq1_error_vs_count`, `rq1_error_vs_dist`, `rq1_error_vs_conf`, `rq1_spearman.csv` |
-| RQ2 신뢰도 게이팅 | `pareto_hole_PSNR`, `pareto_hole_LPIPS`, `reuse_vs_hole_PSNR` (같은 재사용 비율에서 Proposed vs Boundary vs Random) |
+| RQ1 오차 분석 | `rq1_error_vs_outside`(원본 시야 밖 거리별 오차), `rq1_hole_mae_by_frame`, `rq1_error_vs_age`, `rq1_error_vs_count`, `rq1_error_vs_dist`, `rq1_error_vs_conf`, `rq1_spearman.csv` |
+| RQ2 신뢰도 게이팅 | `pareto_hole_PSNR`, `pareto_hole_LPIPS`, `reuse_vs_hole_PSNR` (같은 재사용 비율에서 Outside vs Random-Outside, Proposed vs Boundary vs Random) |
 | RQ3 τ 민감도 | `rq3_sensitivity`, `rq3_nondominated.csv`, `rq3_weight_sweep.csv`, `rq3_loco.csv` (τ를 다른 클립에서 고르고 남은 클립에서 평가) |
 
 ## 문제가 생기면

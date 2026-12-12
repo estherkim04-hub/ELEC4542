@@ -16,7 +16,7 @@ from dvid.evaluation import flow_warping_error, frame_metrics
 from dvid.geometry import add_to_scene, pose_from_center, render, scene_from_rgbd
 from dvid.inpainting import selective_composite
 from dvid.pipeline import run_sequence
-from dvid.reuse import ReusePolicy, boundary_error, confidence, reprojection_error
+from dvid.reuse import ReusePolicy, boundary_error, confidence, outside_distance, reprojection_error
 from dvid.types import Scene
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
@@ -154,6 +154,41 @@ def test_stored_points_are_gated_and_tracked(world, monkeypatch):
     assert (last["age"][D[-1]["hole_mask"]] == 0).all()
 
 
+def test_outside_distance():
+    T = pose_from_center([0.5, 0, 0])            # camera moved right by 0.5 m
+    depth = np.full((H, W), 4.0, np.float32)
+    mask = np.ones((H, W), bool)
+    d = outside_distance(depth, mask, T, K)
+    # a wall at 4 m shifts by f*0.5/4 = 102 px: the right ~102 columns were never seen
+    shift = K[0, 0] * 0.5 / 4.0
+    assert d[:, : W - int(shift) - 2].max() == 0
+    assert d[H // 2, W - 1] == pytest.approx(shift, abs=1.5)
+    assert outside_distance(np.zeros((H, W), np.float32), mask, T, K)[0, 0] == 1e4  # no depth
+
+
+def test_outside_gate_tau1_reuses_only_disocclusions(world):
+    _, _, src, _ = world
+    T = POSES[1]
+    frames = run_sequence(src, POSES[:2], "E_conf", seed=0, policy=ReusePolicy(tau=1.0, score="outside"))
+    r = frames[1]["reuse"]
+    assert r["outside_candidates"] > 0               # border content existed ...
+    assert 0 < r["added"] <= r["candidates"] - r["outside_candidates"]   # ... and none of it was added
+    D = run_sequence(src, POSES[:2], "D_reuse", seed=0)
+    assert D[1]["reuse"]["added"] > r["added"]
+    added = [_total(run_sequence(src, POSES, "E_conf", seed=0, policy=ReusePolicy(tau=t, score="outside")), "added")
+             for t in (0.0, 0.1, 0.6, 1.0, np.inf)]
+    assert all(x >= y for x, y in zip(added, added[1:])), added
+    assert added[-1] == 0 and added[-2] > 0
+
+
+def test_random_outside_matches_outside_count(world):
+    _, _, src, _ = world
+    out = run_sequence(src, POSES, "E_conf", seed=0, policy=ReusePolicy(tau=1.0, score="outside"))
+    rnd = run_sequence(src, POSES, "E_conf", seed=0, policy=ReusePolicy(tau=1.0, score="random", ref="outside"))
+    first = next(i for i, f in enumerate(out) if f["reuse"].get("candidates", 0))
+    assert rnd[first]["reuse"]["added"] == out[first]["reuse"]["added"]
+
+
 def test_boundary_error_uses_depth_edges_not_image_border():
     depth = np.full((H, W), 4.0, np.float32)
     depth[:, :300] = 2.0
@@ -238,13 +273,16 @@ def test_sweep_runner_analysis_end_to_end(world, tmp_path):
     out = tmp_path / "out"
     args = ["--input", str(tmp_path / "runs"), "--output", str(out), "--bands", "0.1",
             "--seeds", "0", "--taus", "0.6", "--device", "cpu", "--no-save-frames"]
+    outside_jobs = run_tau_sweep.main(args + ["--modes", "outside", "random_outside", "--taus-outside", "1.0", "--list"])
+    assert {j[2]["label"] for j in outside_jobs} >= {"E_outside_tau1.00", "E_random_outside_tau1.00"}
+    args += ["--modes", "proposed", "boundary", "random", "outside", "--taus-outside", "1.0"]
     jobs = run_tau_sweep.main(args + ["--list"])
     labels = sorted({j[2]["label"] for j in jobs})
-    assert labels == sorted(["A_warp", "B_full", "C_selective", "D_reuse",
-                             "E_proposed_tau0.60", "E_boundary_tau0.60", "E_random_tau0.60"])
+    assert labels == sorted(["A_warp", "B_full", "C_selective", "D_reuse", "E_proposed_tau0.60",
+                             "E_boundary_tau0.60", "E_random_tau0.60", "E_outside_tau1.00"])
     run_tau_sweep.main(args + ["--shard", "0/2"])
     run_tau_sweep.main(args + ["--shard", "1/2"])
-    assert len(list(out.glob("*/*/seed0/frames.json"))) == 14
+    assert len(list(out.glob("*/*/seed0/frames.json"))) == 16
     summary = aggregate_sweep.main(["--output", str(out), "--y", "hole_PSNR"])
     by = {(s["label"], s["band"]): s for s in summary}
     C, D, E = by[("C_selective", 0.1)], by[("D_reuse", 0.1)], by[("E_proposed_tau0.60", 0.1)]
@@ -253,11 +291,13 @@ def test_sweep_runner_analysis_end_to_end(world, tmp_path):
     assert (out / "pareto_hole_PSNR.png").exists() and (out / "reuse_vs_hole_PSNR.png").exists()
     fr, br, sp = analyze_rq1.main(["--output", str(out)])
     assert any(r["kind"] == "age" and r["label"] == "D_reuse" and r["n_pixels"] for r in br)
+    assert any(r["kind"] == "outside" and r["bin"] == "0" and r["n_pixels"] for r in br)
     assert any(r["stat"] == "spearman_conf_err" and r["label"] == "D_reuse" for r in sp)
     assert (out / "rq1_error_vs_dist.png").exists()
     sens, nd, sweep, loco = analyze_rq3.main(["--output", str(out)])
     assert {r["score"] for r in sens} >= {"proposed", "boundary", "random", "C_selective", "D_reuse"}
-    assert any(r["nondominated"] for r in nd) and len(sweep) == 11 and loco
+    assert any(r["nondominated"] for r in nd) and len(sweep) == 22 and loco
+    assert any(r["label"] == "E_outside_tau1.00" for r in nd)
     assert (out / "rq3_sensitivity.png").exists()
     # resumable: a second run skips finished jobs
     f = out / "re10k_a_d0.1" / "D_reuse" / "seed0" / "frames.json"

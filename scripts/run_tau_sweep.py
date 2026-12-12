@@ -13,6 +13,9 @@ Conditions (labels = output folder names):
     E_proposed_tau<τ>     c = exp(-α e_boundary - β e_reproj) >= τ   (dvid/reuse.py)
     E_boundary_tau<τ>     ablation: boundary term only, same number of pixels per frame
     E_random_tau<τ>       ablation: random pixels, same number per frame
+    E_outside_tau<τ>      hole-type gate: c = exp(-d_out/32px), d_out = px outside the
+                          source view (τ=1: reuse disocclusions only, border always fresh)
+    E_random_outside_tau<τ>  random pixels, same number per frame as E_outside
     (suffix _nostored: gate only new points, not points already in the scene)
 E with tau=0 is D and with tau=inf is C, so those two are not run again.
 Each frame row also carries RQ1 statistics ("rq1": error binned by distance to
@@ -43,13 +46,15 @@ from dvid.evaluation import (flow_warping_error, frame_metrics,  # noqa: E402
                              temporal_reprojection_error)
 from dvid.geometry import fill_background_depth, scene_from_rgbd  # noqa: E402
 from dvid.pipeline import run_sequence  # noqa: E402
-from dvid.reuse import ReusePolicy, boundary_distance  # noqa: E402
+from dvid.reuse import ReusePolicy, boundary_distance, outside_distance  # noqa: E402
 
 BASELINES = ("A_warp", "B_full", "C_selective", "D_reuse")
-MODES = ("proposed", "boundary", "random")
+MODES = ("proposed", "boundary", "random", "outside", "random_outside")
+OUTSIDE_MODES = ("outside", "random_outside")
 DIST_BINS = [0, 2, 4, 8, 16, 32, 64, np.inf]           # px to estimated depth edge
 AGE_BINS = [0, 1, 2, 3, 4, 6, 9, 13, np.inf]          # 0 = inpainted this frame
 CONF_BINS = list(np.linspace(0, 1, 11))
+OUT_BINS = [0, 1e-3, 8, 16, 32, 64, 128, np.inf]      # px outside the source view (0 = inside)
 
 
 def read_rgb(p):
@@ -78,11 +83,12 @@ def find_sequences(root, bands=None):
     return seqs
 
 
-def condition_specs(baselines, taus, modes, gate_stored=True, alpha=4.0, beta=1.0):
+def condition_specs(baselines, taus, modes, gate_stored=True, alpha=4.0, beta=1.0,
+                    taus_outside=(0.1, 0.3, 0.6, 1.0)):
     specs = [dict(label=c, condition=c) for c in baselines]
     suffix = "" if gate_stored else "_nostored"
     for m in modes:
-        for tau in taus:
+        for tau in (taus_outside if m in OUTSIDE_MODES else taus):
             if tau <= 0 or np.isinf(tau):
                 continue  # == D / == C
             specs.append(dict(label=f"E_{m}_tau{tau:.2f}{suffix}", condition="E_conf",
@@ -111,11 +117,13 @@ def _spearman(a, b, rng, max_n=50000):
     return float(np.corrcoef(ra, rb)[0, 1])
 
 
-def rq1_stats(rgb, gt, fixed_hole, boundary_dist, diag, seed=0):
+def rq1_stats(rgb, gt, fixed_hole, boundary_dist, diag, seed=0, out_dist=None):
     """RQ1: where and when is hole error large? GT is used here only to MEASURE."""
     rng = np.random.default_rng(seed)
     err = np.abs(rgb.astype(np.float32) - gt.astype(np.float32)).mean(axis=2)
     out = {"dist": _binned(boundary_dist[fixed_hole], err[fixed_hole], DIST_BINS)}
+    if out_dist is not None:
+        out["outside"] = _binned(out_dist[fixed_hole], err[fixed_hole], OUT_BINS)
     out_rows = {"spearman_dist_err": _spearman(boundary_dist[fixed_hole], err[fixed_hole], rng)}
     if diag is not None:
         shown = fixed_hole & (diag["age"] >= 0)          # reused (>=1) or fresh (0)
@@ -171,7 +179,10 @@ def run_job(seq, seed, spec, out_root, opts, flow_fn=None):
     t0 = time.perf_counter()
     policy = None
     if spec["condition"] == "E_conf":
-        policy = ReusePolicy(tau=spec["tau"], score=spec["score"], gate_stored=spec["gate_stored"],
+        score, ref = spec["score"], "proposed"
+        if score in OUTSIDE_MODES:
+            score, ref = ("outside", "outside") if score == "outside" else ("random", "outside")
+        policy = ReusePolicy(tau=spec["tau"], score=score, ref=ref, gate_stored=spec["gate_stored"],
                              alpha=spec["alpha"], beta=spec["beta"], seed=seed)
     frames = run_sequence(scene, poses, spec["condition"], seed=seed, policy=policy)
     wall = time.perf_counter() - t0
@@ -188,6 +199,7 @@ def run_job(seq, seed, spec, out_root, opts, flow_fn=None):
         corr_depth = fill_background_depth(a_depth, fixed_hole)
         # Estimated depth boundaries of this view (same for every condition).
         bdist = boundary_distance(corr_depth)
+        odist = outside_distance(corr_depth, fixed_hole, poses[k], K)
         reuse = f.get("reuse") or {}
         row = {"clip": seq.name, "band": band_of(seq), "frame": k, "seed": seed,
                "label": spec["label"], "condition": spec["condition"],
@@ -207,7 +219,8 @@ def run_job(seq, seed, spec, out_root, opts, flow_fn=None):
                                      border_mask(seq, base, opts.border, k, fixed_hole),
                                      use_lpips=opts.lpips, device=opts.device))
             if fixed_hole.any():
-                row["rq1"], extra = rq1_stats(rgb, gt, fixed_hole, bdist, f.get("diag"), seed + k)
+                row["rq1"], extra = rq1_stats(rgb, gt, fixed_hole, bdist, f.get("diag"), seed + k, odist)
+                row["outside_fraction_of_hole"] = float((odist[fixed_hole] > 0).mean())
                 row.update(extra)
         if prev is not None:
             for name, region in (("all", np.ones((H, W), bool)), ("hole", prev["fixed_hole"])):
@@ -263,8 +276,11 @@ def main(argv=None):
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--baselines", nargs="*", default=list(BASELINES), choices=BASELINES)
     p.add_argument("--taus", type=float, nargs="*", default=[0.2, 0.4, 0.6, 0.8])
-    p.add_argument("--modes", nargs="*", default=list(MODES), choices=list(MODES),
-                   help="E variants: proposed, and the matched-count ablations boundary / random")
+    p.add_argument("--taus-outside", type=float, nargs="*", default=[0.1, 0.3, 0.6, 1.0],
+                   help="τ for the outside / random_outside modes (1.0 = disocclusions only)")
+    p.add_argument("--modes", nargs="*", default=["proposed", "boundary", "random"], choices=list(MODES),
+                   help="E variants: proposed (+ matched ablations boundary / random) and "
+                        "outside (+ matched random_outside)")
     p.add_argument("--no-gate-stored", action="store_true",
                    help="ablation: gate only new points (labels get _nostored)")
     p.add_argument("--alpha", type=float, default=4.0)
@@ -287,7 +303,8 @@ def main(argv=None):
     if opts.limit_sequences:
         seqs = seqs[:opts.limit_sequences]
     jobs = make_jobs(seqs, opts.seeds, condition_specs(opts.baselines, opts.taus, opts.modes,
-                                                       not opts.no_gate_stored, opts.alpha, opts.beta))
+                                                       not opts.no_gate_stored, opts.alpha, opts.beta,
+                                                       opts.taus_outside))
     i, n = parse_shard(opts.shard)
     mine = jobs[i::n]
     if opts.list:

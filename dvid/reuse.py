@@ -30,9 +30,22 @@ tau = 0 never gates (== Condition D); tau = inf adds nothing (== Condition C).
 
 Ablations (score): "proposed" (above), "boundary" (beta = 0) and "random".
 With matched=True (default) the ablations remove/add exactly as many pixels
-per frame as "proposed" would at the same tau, choosing WHICH by their own score,
-so any difference at a given tau is due to the choice of pixels, not the
-reuse ratio.
+per frame as the reference score `ref` would at the same tau, choosing WHICH by
+their own score, so any difference at a given tau is due to the choice of
+pixels, not the reuse ratio.
+
+Hole-type score "outside" (added after the first sweep showed that reuse error
+concentrates in regions OUTSIDE the source view, far from depth edges):
+
+    c_out(p) = exp(-d_out(p) / out_scale_px)
+
+d_out = how far (px) p lands outside the source image when lifted with its depth
+and projected into the source camera (0 inside, i.e. a disocclusion; large or
+behind the camera = border content the source never saw). tau = 1 reuses only
+disocclusions and re-inpaints all border content every frame; smaller tau
+also reuses border content up to out_scale * ln(1/tau) px outside. The source
+camera never moves, so c_out is fixed per point and the stored-point gate has
+nothing to re-decide. Use score="random", ref="outside" for its matched control.
 """
 from dataclasses import dataclass
 
@@ -44,7 +57,8 @@ from .geometry import (NEAR, append_points, depth_edges, fill_background_depth, 
 from .inpainting import inpaint, selective_composite
 from .types import Scene
 
-SCORES = ("proposed", "boundary", "random")
+SCORES = ("proposed", "boundary", "random", "outside")
+REFS = ("proposed", "outside")
 
 
 @dataclass
@@ -60,10 +74,16 @@ class ReusePolicy:
     depth_tol: float = 0.05
     color_scale: float = 20.0
     seed: int = 0
+    ref: str = "proposed"
+    out_scale_px: float = 32.0
 
     def __post_init__(self):
         if self.score not in SCORES:
             raise ValueError(f"unknown score {self.score!r}")
+        if self.ref not in REFS:
+            raise ValueError(f"unknown ref {self.ref!r}")
+        if self.score == "outside":
+            self.ref = "outside"
         if self.tau < 0:
             raise ValueError("tau must be >= 0")
 
@@ -125,14 +145,39 @@ def confidence(e_boundary, e_reproj, alpha=4.0, beta=1.0):
     return np.exp(-alpha * e_boundary - beta * e_reproj).astype(np.float32)
 
 
+def outside_distance(depth, mask, T, K, behind=1e4):
+    """Pixels (H,W) of `mask` lifted with `depth` from pose T and projected into
+    the SOURCE camera (world frame, identity pose, same K): distance in px to the
+    source image rectangle (0 inside; `behind` if behind the source camera or no
+    depth). Elsewhere 0."""
+    out = np.zeros((H, W), np.float32)
+    sel = mask & (depth > 0) & np.isfinite(depth)
+    out[mask & ~sel] = behind
+    if not sel.any():
+        return out
+    P_cam, v, u = unproject(np.where(sel, depth, 0).astype(np.float32), K)
+    P = (P_cam - T[:3, 3]) @ T[:3, :3]          # world = source camera frame
+    z = P[:, 2]
+    d = np.full(len(z), behind, np.float32)
+    ok = z > NEAR
+    pu = K[0, 0] * P[ok, 0] / z[ok] + K[0, 2]
+    pv = K[1, 1] * P[ok, 1] / z[ok] + K[1, 2]
+    dx = np.maximum(np.maximum(-pu, pu - (W - 1)), 0)
+    dy = np.maximum(np.maximum(-pv, pv - (H - 1)), 0)
+    d[ok] = np.minimum(np.hypot(dx, dy), behind)
+    out[v, u] = d
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # Selection (proposed threshold, or matched-count ablations)
 # --------------------------------------------------------------------------- #
 def _select(cands, c_prop, e_b, policy, rng):
-    """Boolean mask (subset of `cands`) of pixels that pass the gate. With
-    matched=True the ablations keep the same number as 'proposed' would."""
+    """Boolean mask (subset of `cands`) of pixels that pass the gate. `c_prop`
+    is the reference score's confidence (policy.ref). With matched=True the
+    ablations keep the same number as the reference would."""
     passed = cands & (c_prop >= policy.tau)
-    if policy.score == "proposed":
+    if policy.score == policy.ref:
         return passed
     if policy.score == "boundary" and not policy.matched:
         return cands & (confidence(e_b, 0.0, policy.alpha, 0.0) >= policy.tau)
@@ -171,7 +216,7 @@ def run_reuse(scene, poses, seed=0, policy=None, timer=None):
 
         # (1) gate stored inpainted points in the current view
         reused_px = (index >= n_src)
-        if policy.active and policy.gate_stored and reused_px.any():
+        if policy.active and policy.gate_stored and policy.ref != "outside" and reused_px.any():
             e_b = boundary_error(depth, policy.edge_thresh, policy.scale_px)
             er = np.zeros((H, W), np.float32)
             er[reused_px] = e_rep[index[reused_px] - n_src]
@@ -229,8 +274,13 @@ def run_reuse(scene, poses, seed=0, policy=None, timer=None):
                 else:
                     comb = np.where(holes, new_depth, depth).astype(np.float32)
                     e_b = boundary_error(comb, policy.edge_thresh, policy.scale_px)
-                    c_prop = confidence(e_b, er_new, policy.alpha, policy.beta)
-                    keep = _select(cands, c_prop, e_b, policy, rng)
+                    if policy.ref == "outside":
+                        d_out = outside_distance(new_depth, cands, T, scene.K)
+                        c_ref = np.exp(-d_out / policy.out_scale_px).astype(np.float32)
+                        stats["outside_candidates"] = int((cands & (d_out > 0)).sum())
+                    else:
+                        c_ref = confidence(e_b, er_new, policy.alpha, policy.beta)
+                    keep = _select(cands, c_ref, e_b, policy, rng)
             else:
                 keep = cands
             stats["candidates"] = int(cands.sum())

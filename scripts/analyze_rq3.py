@@ -11,7 +11,7 @@ This script reports, per displacement band:
                         post-hoc pick on the same data
   rq3_sensitivity.png/pdf
 
-    python scripts/analyze_rq3.py --output sweep_results [--score proposed]
+    python scripts/analyze_rq3.py --output sweep_results [--scores proposed outside]
 """
 import argparse
 import csv
@@ -66,7 +66,7 @@ def write_csv(path, rows):
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--score", default="proposed")
+    p.add_argument("--scores", nargs="*", default=["proposed", "outside"])
     p.add_argument("--weights", type=float, nargs="*", default=[0.25, 0.5, 0.75])
     a = p.parse_args(argv)
     rows = load_rows(a.output)
@@ -74,43 +74,47 @@ def main(argv=None):
     bands = sorted(b for b in {s["band"] for s in summary} if b != "all")
     sens, nd, sweep, loco = [], [], [], []
     for band in bands:
-        for score in ("proposed", "boundary", "random"):
+        for score in COLORS:
             for s in curve(summary, band, score):
                 if score != "proposed" and s["condition"] != "E_conf":
                     continue
                 sens.append({"band": band, "score": score if s["condition"] == "E_conf" else s["label"],
                              "tau": _tau(s), Q: s[Q], TM: s[TM], "hole_LPIPS": s.get("hole_LPIPS", float("nan")),
                              "reuse_fraction": s.get("reuse_fraction", float("nan")), "n_units": s["n_units"]})
-        pts = curve(summary, band, a.score)
-        if not pts:
-            continue
-        for s, ok in zip(pts, nondominated(pts)):
+        # non-dominated set over C, D and every E variant together
+        allpts = [s for s in summary if s["band"] == band and Q in s and TM in s and (
+            s["label"] in ("C_selective", "D_reuse") or (s["condition"] == "E_conf" and s["gate_stored"] is not False))]
+        for s, ok in zip(allpts, nondominated(allpts)):
             nd.append({"band": band, "label": s["label"], "tau": _tau(s), Q: s[Q], TM: s[TM], "nondominated": ok})
-        for w in np.round(np.linspace(0, 1, 11), 2):
-            s = preferred(pts, w)
-            sweep.append({"band": band, "w_fidelity": w, "preferred": s["label"], "tau": _tau(s)})
-        # leave-one-clip-out selection
-        clips = sorted({r["clip"] for r in rows if r["band"] == band})
-        labels = {s["label"] for s in pts}
-        for held in clips if len(clips) > 1 else []:
-            train = summarize([r for r in rows if r["band"] == band and r["clip"] != held and r["label"] in labels])
-            test = {s["label"]: s for s in summarize([r for r in rows if r["clip"] == held and r["label"] in labels])
-                    if s["band"] == band}
-            tpts = [s for s in train if s["band"] == band and Q in s and TM in s]
-            tpts = sorted(tpts, key=_tau)
-            for w in a.weights:
-                if not tpts:
-                    continue
-                chosen = preferred(tpts, w)["label"]
-                t = test.get(chosen)
-                if t is None or Q not in t or TM not in t:
-                    continue
-                loco.append({"band": band, "held_out_clip": held, "w_fidelity": w, "chosen": chosen,
-                             Q: t[Q], TM: t[TM],
-                             "C_" + Q: test.get("C_selective", {}).get(Q, float("nan")),
-                             "C_" + TM: test.get("C_selective", {}).get(TM, float("nan")),
-                             "D_" + Q: test.get("D_reuse", {}).get(Q, float("nan")),
-                             "D_" + TM: test.get("D_reuse", {}).get(TM, float("nan"))})
+        for score in a.scores:
+            pts = curve(summary, band, score)
+            if len(pts) <= 2:  # only C and D
+                continue
+            for w in np.round(np.linspace(0, 1, 11), 2):
+                s = preferred(pts, w)
+                sweep.append({"band": band, "score": score, "w_fidelity": w, "preferred": s["label"], "tau": _tau(s)})
+            # leave-one-clip-out selection
+            clips = sorted({r["clip"] for r in rows if r["band"] == band})
+            labels = {s["label"] for s in pts}
+            for held in clips if len(clips) > 1 else []:
+                train = summarize([r for r in rows if r["band"] == band and r["clip"] != held and r["label"] in labels])
+                test = {s["label"]: s for s in summarize([r for r in rows if r["clip"] == held and r["label"] in labels])
+                        if s["band"] == band}
+                tpts = [s for s in train if s["band"] == band and Q in s and TM in s]
+                tpts = sorted(tpts, key=_tau)
+                for w in a.weights:
+                    if not tpts:
+                        continue
+                    chosen = preferred(tpts, w)["label"]
+                    t = test.get(chosen)
+                    if t is None or Q not in t or TM not in t:
+                        continue
+                    loco.append({"band": band, "score": score, "held_out_clip": held, "w_fidelity": w, "chosen": chosen,
+                                 Q: t[Q], TM: t[TM],
+                                 "C_" + Q: test.get("C_selective", {}).get(Q, float("nan")),
+                                 "C_" + TM: test.get("C_selective", {}).get(TM, float("nan")),
+                                 "D_" + Q: test.get("D_reuse", {}).get(Q, float("nan")),
+                                 "D_" + TM: test.get("D_reuse", {}).get(TM, float("nan"))})
     write_csv(a.output / "rq3_sensitivity.csv", sens)
     write_csv(a.output / "rq3_nondominated.csv", nd)
     write_csv(a.output / "rq3_weight_sweep.csv", sweep)

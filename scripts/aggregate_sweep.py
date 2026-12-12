@@ -17,7 +17,8 @@ from pathlib import Path
 import numpy as np
 
 ID_COLS = ("clip", "band", "frame", "seed", "label", "condition", "tau", "score", "gate_stored")
-COLORS = {"proposed": "#257de0", "boundary": "#f47230", "random": "#00b894"}  # categorical slots 1-3
+COLORS = {"proposed": "#257de0", "boundary": "#f47230", "random": "#00b894",
+          "outside": "#6a4ce2", "random_outside": "#f2a600"}  # categorical slots 1, 2, 3, 7, 4
 BASE_MARK = {"C_selective": ("s", "C"), "D_reuse": ("D", "D")}
 INK, INK2, GRID = "#1f1f1f", "#6b6b6b", "#e4e4e4"
 

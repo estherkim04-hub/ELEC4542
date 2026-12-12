@@ -22,6 +22,18 @@ Per-point insertion frame and display count are tracked for RQ1.
 
 τ = 0 ≡ D and τ = ∞ ≡ C, bit-exact (tested), so the E curve runs between the two baselines.
 
+## Hole-type score (E-Outside), added after the first sweep
+The first sweep (1 clip, d0.05/0.1) showed that reuse error is concentrated **far from depth edges, in content
+outside the source view** (≥64 px from an edge: C 16.8 vs D 57.1 hole MAE), and that c(p) correlated positively with
+error (ρ = +0.13 in D). So a second score gates on where the content lies relative to the source view:
+
+    c_out(p) = exp(−d_out(p) / 32 px)
+
+d_out = px outside the source image after lifting p with its depth and projecting into the source camera
+(0 = disocclusion). τ = 1 reuses disocclusions only and re-inpaints all border content every frame; smaller τ also
+reuses border content up to 32·ln(1/τ) px outside. Modes: `outside` and its matched control `random_outside`
+(random pixels, same count per frame). RQ1 bins error by d_out (`rq1_error_vs_outside`).
+
 ## Ablations
 `E_proposed`, `E_boundary` (β = 0) and `E_random`. With matched selection (default) the ablations add/remove
 exactly as many pixels per frame as `E_proposed` at the same τ, choosing which ones by their own score.
