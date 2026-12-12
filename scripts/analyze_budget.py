@@ -8,6 +8,7 @@ costs dP hole-PSNR and gains dT temporal MAE. A policy spends a total consistenc
   uniform  every sequence moves together along the C-D chord (linear model)
   uniform_measured  every sequence at the same measured E_fraction level (needs the fraction sweep)
   hole     sequences with larger Condition-A hole fraction first (GT-free, no parameters)
+  hole_levelwise  first reuse step of every sequence (hole order), then the next step, ...
   band     larger camera displacement first (GT-free)
   oracle   cheapest dB-per-TMAE step first (uses GT; upper bound)
 
@@ -81,6 +82,7 @@ def curves(st, nseq, lams):
     orders = {
         "uniform": None,
         "hole": st.sort_values(["fixed_hole_fraction", "lo"], ascending=[False, True]).index,
+        "hole_levelwise": st.sort_values(["lo", "fixed_hole_fraction"], ascending=[True, False]).index,
         "band": st.sort_values(["band", "lo"], ascending=[False, True]).index,
         "oracle": st.assign(r=st.dP / st.dT.where(st.dT > 0, np.nan)).sort_values("r").index,
     }
