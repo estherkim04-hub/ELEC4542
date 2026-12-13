@@ -1,0 +1,147 @@
+% =========================================================
+% IPIU 2026 Workshop Style File
+% Author / Maintainer: Joohyun Chang
+% Created: 2025-12-11
+% =========================================================
+\ProvidesPackage{IPIU}[2025/12/11 IPIU 2026 workshop style by Joohyun Chang]
+
+% ==========================================
+%  기본: 영어 논문용 (Times + newtxtext/newtxmath)
+% ==========================================
+\RequirePackage[T1]{fontenc}
+\RequirePackage{newtxtext}
+\RequirePackage{newtxmath}
+\RequirePackage[english]{babel}
+
+% --- 수학 및 레이아웃 패키지 ---
+\let\Bbbk\relax
+\RequirePackage{calc,amsmath,amssymb,amsfonts}
+\RequirePackage{xcolor,multicol,fancyhdr}
+\RequirePackage{array,hhline,enumitem}
+\RequirePackage{caption}
+\RequirePackage{titlesec}
+\RequirePackage{indentfirst}
+\RequirePackage{graphicx}
+\RequirePackage{booktabs}
+\RequirePackage{kotex}
+
+% --- 여백 설정 (fancyhdr 경고 해결) ---
+\RequirePackage[
+  top=0.3898in,
+  bottom=1in,
+  left=0.7874in,
+  right=0.5909in,
+  includehead,
+  nofoot,
+  headheight=14pt, 
+  headsep=0.7709in
+]{geometry}
+
+% --- 페이지 헤더 스타일 ---
+\fancypagestyle{Standard}{
+  \fancyhf{} % clear header/footer
+
+  % (원본 스타일) 좌: 워크샵명 / 우: 날짜
+  \fancyhead[L]{\textcolor{gray}{\textbf{제 39 회 영상처리 및 이해에 관한 워크샵}}}
+  \fancyhead[R]{\textcolor{gray}{\textbf{2027.2.17--2.19}}}
+
+  % 하단 중앙 페이지 번호
+  % \fancyfoot[C]{\thepage}
+
+  % 헤더 밑줄
+  \renewcommand{\headrulewidth}{0.4pt}
+  \renewcommand{\footrulewidth}{0pt}
+}
+\pagestyle{Standard}
+% \fancypagestyle{Standard}{
+%     \fancyhf{}
+%     \fancyhead[C]{%
+%         {\fontsize{11}{13}\selectfont
+%         \textcolor{gray}{\textbf{\underline{38th Workshop on Image Processing and Understanding
+%         \hspace{5.5cm} 2026. 2.4--2.6}}}%
+%         }
+%     }
+%     \renewcommand\headrulewidth{0pt}
+% }
+% \pagestyle{Standard}
+
+% --- abstract 내용을 저장할 박스 ---
+\newsavebox{\ipiu@absbox}
+
+% --- Abstract 환경: "출력" 대신 "저장" ---
+\renewenvironment{abstract}{%
+  \global\setbox\ipiu@absbox=\vbox\bgroup
+    \hsize=\textwidth
+    \begin{center}
+      {\bfseries\fontsize{12}{14}\selectfont Abstract}
+    \end{center}
+    \vspace{0.5\baselineskip}
+    \noindent
+}{%
+    \par
+  \egroup
+}
+
+% --- maketitle: 제목+저자+Abstract(저장된 박스)를 1단으로 찍고 2단 시작 ---
+\makeatletter
+\renewcommand{\maketitle}{%
+  \twocolumn[{%
+    \thispagestyle{Standard}%
+    \begin{center}
+      {\bfseries\fontsize{14}{16}\selectfont \@title \par}%
+      \vskip 1em
+      {\fontsize{10}{12}\selectfont \@author \par}%
+    \end{center}
+    \vspace{0.5\baselineskip}
+
+    % 저장된 abstract 출력
+    \ifvoid\ipiu@absbox\else
+      \unvbox\ipiu@absbox
+      \vspace{1.0\baselineskip}
+      \par\bigskip
+      \par\bigskip
+    \fi
+  }]%
+}
+\makeatother
+
+% --- 캡션 설정 ---
+\captionsetup{
+    font=footnotesize,
+    labelfont=bf,
+    labelsep=period
+}
+
+% --- Section 스타일 ---
+\titleformat{\section}
+  {\bfseries\fontsize{12}{14}\selectfont}
+  {\thesection.}{0.5em}{}
+
+\titleformat{name=\section,numberless}
+  {\centering\bfseries\fontsize{12}{14}\selectfont}
+  {}{0pt}{}
+
+\titleformat{\subsection}
+  {\bfseries\fontsize{11}{13}\selectfont}
+  {\thesubsection.}{0.5em}{}
+
+% --- Author 헬퍼 커맨드 ---
+\newcommand{\IPIUAuthor}[3]{%
+  \author{%
+    {\fontsize{10}{12}\selectfont #1}\\[4pt]
+    {\fontsize{10}{12}\selectfont #2}\\[4pt]
+    {\fontsize{10}{12}\selectfont #3}%
+  }%
+}
+
+% --- 텍스트 스타일 ---
+\setlength{\parindent}{1.5em}
+\setlength{\parskip}{0pt}
+\setlength{\footskip}{15pt}
+
+% --- Hyperref (충돌 방지를 위해 가장 마지막에 로드) ---
+\RequirePackage{hyperref}
+\hypersetup{
+    colorlinks=true,
+    allcolors=blue
+}
