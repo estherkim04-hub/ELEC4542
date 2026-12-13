@@ -1,6 +1,6 @@
 """Qualitative figure (Fig. 4): GT | C | tau=0.9 for a gate-ON and a gate-OFF sequence.
 
-Usage: python scripts/paper_fig4.py <frame_dir> <out_prefix>
+Usage: python scripts/paper_fig4.py <frame_dir> <out_prefix> [on_label] [off_label]
 <frame_dir> holds ON_GT.jpg, ON_C.png, ON_Fraction.png, OFF_GT.jpg, OFF_C.png, OFF_Fraction.png.
 """
 import sys
@@ -25,14 +25,26 @@ off = [load("OFF", n) for n, _ in NAMES]
 h_full = on[0].shape[0] / on[0].shape[1]
 fig, axes = plt.subplots(2, 3, figsize=(7.0, 7.0 / 3 * 2 * h_full + 0.3),
                          gridspec_kw=dict(hspace=0.03, wspace=0.02))
-rows = [(on, "Gate ON"), (off, "Gate OFF")]
+rows = [(on, "Gate ON\n" + (sys.argv[3] if len(sys.argv) > 3 else "")),
+        (off, "Gate OFF\n" + (sys.argv[4] if len(sys.argv) > 4 else ""))]
+# column of the proposed rule's actual output in each row: ON -> reuse (tau=0.9), OFF -> C
+PROPOSED = {0: 2, 1: 1}
+GREEN = "#1a9850"
 for r, (ims, lab) in enumerate(rows):
     for c, im in enumerate(ims):
         ax = axes[r, c]
         ax.imshow(im)
         ax.set_xticks([]); ax.set_yticks([])
-        for s in ax.spines.values():
-            s.set_linewidth(0.4)
+        chosen = PROPOSED[r] == c
+        for sp in ax.spines.values():
+            sp.set_linewidth(2.2 if chosen else 0.4)
+            sp.set_edgecolor(GREEN if chosen else "black")
+        if chosen:
+            ax.text(0.015, 0.97, "Proposed output", transform=ax.transAxes, fontsize=6.5, va="top", ha="left",
+                    color="white", bbox=dict(boxstyle="square,pad=0.25", fc=GREEN, ec="none"))
+        elif c > 0:
+            ax.text(0.015, 0.97, "Not selected", transform=ax.transAxes, fontsize=6.5, va="top", ha="left",
+                    color="white", bbox=dict(boxstyle="square,pad=0.25", fc="#555555", ec="none"))
         if r == 0:
             ax.set_title(NAMES[c][1], fontsize=8, pad=3)
         if c == 0:
