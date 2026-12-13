@@ -8,6 +8,10 @@ Works on any <results>/<seq>/<condition>/seed<k>/frame_XXXX.png tree, e.g. the
                      consecutive output frames, on A's hole mask and on the whole frame.
                      Independent of the background-depth correspondence used by
                      temporal_mae_*, which can favour static reused content.
+  --flow-gt          same flow-warping error, but with RAFT flow and the valid mask computed
+                     once on the GT frame pair: every condition is scored on identical
+                     correspondences and pixels (flow_gt_* columns). GT is used only here,
+                     for evaluation.
   --temporal-regions temporal MAE (same correspondence field as the sweep) split into
                      border / disocclusion holes (needs border_XXXX.png from split_holes.py)
 
@@ -29,9 +33,22 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from dvid.contracts import H, W  # noqa: E402
-from dvid.evaluation import flow_warping_error, frame_metrics, temporal_reprojection_error  # noqa: E402
+from dvid.evaluation import flow_field, flow_warping_error, frame_metrics, temporal_reprojection_error  # noqa: E402
 from dvid.geometry import fill_background_depth  # noqa: E402
 from run_tau_sweep import read_mask, read_rgb  # noqa: E402
+
+
+_GT_FIELDS = {}
+
+
+def gt_field(seq, k, flow_fn):
+    """GT flow k -> k-1 and valid mask, cached across conditions/seeds."""
+    key = (str(seq), k)
+    if key not in _GT_FIELDS:
+        p0, p1 = seq / "gt" / f"frame_{k - 1:04d}.jpg", seq / "gt" / f"frame_{k:04d}.jpg"
+        _GT_FIELDS[key] = flow_field(read_rgb(p0), read_rgb(p1), flow_fn) \
+            if p0.exists() and p1.exists() else None
+    return _GT_FIELDS[key]
 
 
 def score_sequence(seed_dir, seq, opts, flow_fn):
@@ -58,11 +75,19 @@ def score_sequence(seed_dir, seq, opts, flow_fn):
                                      read_mask(own_p) if own_p.exists() else None,
                                      read_mask(border_p) & fixed if border_p.exists() else None,
                                      use_lpips=opts.lpips, device=opts.device))
-        if flow_fn is not None and prev is not None and prev[0] == k - 1:
+        if flow_fn is not None and getattr(opts, "flow", True) and prev is not None and prev[0] == k - 1:
             for name, region in (("hole", fixed), ("all", np.ones((H, W), bool))):
                 r = flow_warping_error(prev[1], rgb, region, flow_fn)
                 row[f"flow_warp_mae_{name}"] = r["flow_warp_mae"]
                 row[f"flow_valid_fraction_{name}"] = r["flow_valid_fraction"]
+        if flow_fn is not None and getattr(opts, "flow_gt", False) and prev is not None \
+                and prev[0] == k - 1 and k > 0:
+            fld = gt_field(seq, k, flow_fn)
+            if fld is not None:
+                for name, region in (("hole", fixed), ("all", np.ones((H, W), bool))):
+                    r = flow_warping_error(prev[1], rgb, region, field=fld)
+                    row[f"flow_gt_warp_mae_{name}"] = r["flow_warp_mae"]
+                    row[f"flow_gt_valid_fraction_{name}"] = r["flow_valid_fraction"]
         if cams is not None:
             dp, bp = a_dir / f"depth_{k:04d}.npy", a_dir / f"border_{k:04d}.png"
             corr = fill_background_depth(np.load(dp).astype(np.float32), fixed) if dp.exists() else None
@@ -130,12 +155,14 @@ def main(argv=None):
     p.add_argument("--gt", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--lpips", action="store_true")
     p.add_argument("--flow", action="store_true")
+    p.add_argument("--flow-gt", action="store_true",
+                   help="also flow-warp with GT-pair flow/valid mask (implies RAFT)")
     p.add_argument("--temporal-regions", action="store_true")
     p.add_argument("--conditions", nargs="*", default=None, help="only these condition folders")
     p.add_argument("--device", default="cpu")
     a = p.parse_args(argv)
     flow_fn = None
-    if a.flow:
+    if a.flow or a.flow_gt:
         from dvid.evaluation import raft_flow
         flow_fn = raft_flow(a.device)
     return run(a, flow_fn)

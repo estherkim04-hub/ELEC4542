@@ -376,3 +376,22 @@ def test_sweep_runner_analysis_end_to_end(world, tmp_path):
     mtime = f.stat().st_mtime
     run_tau_sweep.main(args)
     assert f.stat().st_mtime == mtime
+
+
+def test_posthoc_flow_gt_uses_same_pixels_for_every_condition(world, tmp_path):
+    import argparse
+    _write_sequence(tmp_path / "runs", world, "re10k_a_d0.1")
+    out = tmp_path / "out"
+    run_tau_sweep.main(["--input", str(tmp_path / "runs"), "--output", str(out), "--bands", "0.1",
+                        "--seeds", "0", "--baselines", "C_selective", "D_reuse", "--device", "cpu",
+                        "--modes", "fraction", "--taus-fraction", "0.5"])
+    posthoc_metrics._GT_FIELDS.clear()
+    a = argparse.Namespace(input=tmp_path / "runs", results=out, out=out / "posthoc.csv", gt=False,
+                           lpips=False, conditions=None, device="cpu", flow=False, flow_gt=True)
+    rows, _ = posthoc_metrics.run(a, lambda x, y: np.zeros((H, W, 2), np.float32))
+    scored = [r for r in rows if "flow_gt_warp_mae_hole" in r]
+    assert scored and not any("flow_warp_mae_hole" in r for r in rows)
+    by_frame = {}
+    for r in scored:
+        by_frame.setdefault(r["frame"], set()).add(round(r["flow_gt_valid_fraction_hole"], 9))
+    assert all(len(v) == 1 for v in by_frame.values())   # identical valid pixels across conditions

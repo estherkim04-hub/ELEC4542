@@ -133,6 +133,7 @@ MODES=fraction SEEDS=0 sbatch scripts/cluster/sweep.slurm
 ```bash
 python scripts/check_black_frames.py --results ~/elec4542_data/sweep_results   # 0개인지 확인
 sbatch scripts/cluster/flow_posthoc.slurm      # RAFT flow + border/disocclusion temporal MAE (재인페인팅 없음)
+FLOW_GT=1 sbatch scripts/cluster/flow_posthoc.slurm   # 공통 픽셀 RAFT: GT 쌍에서 flow/유효영역을 한 번 구해 모든 조건에 똑같이 적용 → posthoc_flowgt.csv
 ```
 flow 작업까지 끝나면 `bash scripts/cluster/aggregate.sh`. `posthoc_flow*.csv`랑 `black_frames.csv`도 tgz에 같이 들어가.
 RAFT 가중치 다운로드에 실패하면 게이트웨이에서 먼저 받아둬:

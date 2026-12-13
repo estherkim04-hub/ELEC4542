@@ -169,7 +169,25 @@ def frame_metrics(rgb, gt, fixed_hole, own_hole=None, border=None,
     return out
 
 
-def flow_warping_error(rgb0, rgb1, region, flow_fn, fb_tol=1.0):
+def flow_field(rgb0, rgb1, flow_fn, fb_tol=1.0):
+    """Backward flow t -> t-1 and its forward-backward-consistent, in-bounds mask.
+
+    Computed once on a reference pair (e.g. the GT frames) it gives every condition
+    the same correspondences and the same valid pixels (see flow_warping_error(field=...)).
+    """
+    import cv2
+    check_rgb(rgb0); check_rgb(rgb1)
+    f10 = np.asarray(flow_fn(rgb1, rgb0), np.float32)   # t -> t-1
+    f01 = np.asarray(flow_fn(rgb0, rgb1), np.float32)   # t-1 -> t
+    gy, gx = np.mgrid[0:H, 0:W].astype(np.float32)
+    mx, my = gx + f10[..., 0], gy + f10[..., 1]
+    back = cv2.remap(f01, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+    fb = np.linalg.norm(f10 + back, axis=2)
+    inb = (mx >= 0) & (mx <= W - 1) & (my >= 0) & (my <= H - 1)
+    return f10, inb & (fb <= fb_tol)
+
+
+def flow_warping_error(rgb0, rgb1, region, flow_fn=None, fb_tol=1.0, field=None):
     """Depth-free flicker metric: warp frame t-1 onto frame t with optical flow.
 
     flow_fn(a, b) -> (H, W, 2) flow from a to b in pixels (x, y). Pixels of
@@ -177,21 +195,19 @@ def flow_warping_error(rgb0, rgb1, region, flow_fn, fb_tol=1.0):
     `fb_tol` px are treated as occluded and skipped. Unlike
     temporal_reprojection_error it does not use the background-depth guess that
     Condition D itself uses, so it cannot favour D by construction.
+    field=(f10, ok) from flow_field() uses fixed correspondences instead of the
+    output's own flow, so all conditions are scored on the same pixels.
     Returns {"flow_warp_mae", "flow_valid_fraction"}.
     """
     import cv2
     check_rgb(rgb0); check_rgb(rgb1); check_mask(region)
     if not region.any():
         return {"flow_warp_mae": float("nan"), "flow_valid_fraction": float("nan")}
-    f10 = np.asarray(flow_fn(rgb1, rgb0), np.float32)   # t -> t-1
-    f01 = np.asarray(flow_fn(rgb0, rgb1), np.float32)   # t-1 -> t
+    f10, ok = field if field is not None else flow_field(rgb0, rgb1, flow_fn, fb_tol)
     gy, gx = np.mgrid[0:H, 0:W].astype(np.float32)
-    mx, my = gx + f10[..., 0], gy + f10[..., 1]
-    warped0 = cv2.remap(rgb0, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-    back = cv2.remap(f01, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-    fb = np.linalg.norm(f10 + back, axis=2)
-    inb = (mx >= 0) & (mx <= W - 1) & (my >= 0) & (my <= H - 1)
-    valid = region & inb & (fb <= fb_tol)
+    warped0 = cv2.remap(rgb0, gx + f10[..., 0], gy + f10[..., 1], cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_CONSTANT)
+    valid = region & ok
     if not valid.any():
         return {"flow_warp_mae": float("nan"), "flow_valid_fraction": 0.0}
     err = np.abs(warped0.astype(np.float32) - rgb1.astype(np.float32))[valid].mean()
