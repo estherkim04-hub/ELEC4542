@@ -5,11 +5,18 @@
 % ----- 제목 / 저자 / 날짜 -----
 \title{깊이 기반 이미지-비디오 생성에서 홀 비율에 따른 생성 콘텐츠 재사용 결정}
 
-% 발표자 이름 옆에 작은 o 표시. 공동저자/교신저자가 생기면 이름 뒤에 \textsuperscript{$\dagger$}와 아래 footnote를 다시 넣을 것.
+% 발표자 이름 옆에 작은 o 표시.
+% [지도교수 확인 후] 아래 주석 블록을 쓰고 현재 \IPIUAuthor 블록을 지우면 됨 (교수님 성함으로 교체).
+% \IPIUAuthor
+%   {김진서\textsuperscript{o}, 홍길동\textsuperscript{$\dagger$}}
+%   {중앙대학교 소프트웨어학부}
+%   {estherkim04@naver.com, professor@cau.ac.kr}
+% 그리고 본문의 maketitle 명령 바로 뒤에 다음 두 줄 주석 해제:
+% \renewcommand{\thefootnote}{}
+% \footnotetext{$^{\dagger}$ 교신저자 (Corresponding author)}\renewcommand{\thefootnote}{\arabic{footnote}}
 \IPIUAuthor
   {김진서\textsuperscript{o}}
-  {소속 학과, 소속 대학교 % TODO: 소속 확인
-  }
+  {중앙대학교 소프트웨어학부}
   {estherkim04@naver.com}
 
 \date{}
@@ -130,9 +137,16 @@ RealEstate10K 시험 분할에서 횡방향 이동이 많고 회전이 15도 미
 표~\ref{tab:where}는 개발 집합의 결과이다. $\Delta$는 같은 재사용 비율에서 비율 재사용 곡선을 선형 보간한 값과의 차이이다. 신뢰도 기반 E-Proposed와 Border-only는 같은 재사용 비율에서 화질이 더 낮았다. E-Outside는 PSNR을 0.25 dB 얻었지만 Flow-GT가 1.98 나빠져, 공통 화소 기준의 일관성 이득이 대부분 사라졌다. 무작위 영역 재사용은 곡선과 일치하였다. 또한 식~(\ref{eq:conf})의 신뢰도와 재사용 오류의 상관은 클립 1개에서 0.13이었으나 5개 클립에서는 재현되지 않았다. 재사용 효과는 무엇을 고르느냐보다 얼마나 재사용하느냐에 좌우되었다.
 
 
+\begin{figure*}[!t]
+    \centering
+    \includegraphics[width=0.92\linewidth]{fig4_qualitative.pdf}
+    \caption{정성적 비교. 위: 제안 규칙이 재사용을 켜는(홀 비율 $h\geq\theta$) 시퀀스. 아래: 재사용을 끄는 시퀀스. 위 예에서 C는 매 프레임 새로 생성하므로 원래 장면에 없는 물체(오른쪽 아래)를 만들고, $\tau=0.9$ 재사용은 이전 프레임 내용을 가져와 그릇 주변이 늘어진다. 아래 예는 홀이 작아 두 방법의 결과가 거의 같으므로 재사용으로 얻는 것이 적다. 시간적 깜빡임은 단일 프레임으로 드러나지 않는다.}
+    \label{fig:qual}
+\end{figure*}
+
 \subsection{홀 비율과 재사용 효과}
 
-C에서 D로 갈 때 잃는 화질 1 dB당 얻는 TMAE 감소는 개발 시퀀스에 따라 0.06에서 80 이상까지 달랐다. 홀 비율 $h$는 D의 일관성 이득과 강하게 상관되었고(Spearman $\rho=0.72$ 개발, $0.70$ 평가), 화질 손실과는 약한 음의 상관을 보였다($\rho=-0.19$ 개발, $-0.34$ 평가). 그림~\ref{fig:hole}에서 보듯이 홀이 작은 궤적은 재사용으로 얻는 이득이 거의 없거나 음수이고 화질만 잃는 반면, 홀이 큰 궤적은 큰 이득을 얻으면서 화질 손실이 작거나 오히려 개선되었다.
+C에서 D로 갈 때 잃는 화질 1 dB당 얻는 TMAE 감소는 개발 시퀀스에 따라 0.06에서 80 이상까지 달랐다. 홀 비율 $h$는 D의 일관성 이득과 강하게 상관되었고(Spearman $\rho=0.72$ 개발, $0.70$ 평가), 화질 손실과는 약한 음의 상관을 보였다($\rho=-0.19$ 개발, $-0.34$ 평가). 그림~\ref{fig:hole}에서 보듯이 홀이 작은 궤적은 재사용으로 얻는 이득이 거의 없거나 음수이고 화질만 잃는 반면, 홀이 큰 궤적은 큰 이득을 얻으면서 화질 손실이 작거나 오히려 개선되었다. 그림~\ref{fig:qual}은 두 경우의 예시 프레임이다.
 
 
 \subsection{독립 클립에서의 검증}
