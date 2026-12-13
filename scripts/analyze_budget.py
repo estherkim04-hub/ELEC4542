@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 
-def sequence_table(m, relative=False):
+def sequence_table(m, relative=False, tcol="temporal_mae_hole"):
     lv = {"C_selective": 0.0, "D_reuse": 1.0}
     for lab in m.label.unique():
         g = re.fullmatch(r"E_fraction_tau([\d.]+)", lab)
@@ -33,8 +33,8 @@ def sequence_table(m, relative=False):
             lv[lab] = round(1 - float(g.group(1)), 4)
     m = m[m.label.isin(lv)]
     s = (m.groupby(["clip", "band", "label"])
-          [["hole_PSNR", "temporal_mae_hole", "fixed_hole_fraction", "outside_fraction_of_hole"]]
-          .mean().reset_index())
+          [["hole_PSNR", tcol, "fixed_hole_fraction", "outside_fraction_of_hole"]]
+          .mean().reset_index().rename(columns={tcol: "temporal_mae_hole"}))
     s["level"] = s.label.map(lv)
     feats = (s[s.label == "C_selective"].set_index(["clip", "band"])
              [["fixed_hole_fraction", "outside_fraction_of_hole"]])
@@ -103,12 +103,20 @@ def main():
     p.add_argument("--out", default=None)
     p.add_argument("--exclude", nargs="*", default=[], help="clip id substrings to drop")
     p.add_argument("--relative", action="store_true", help="TMAE gain as %% of C's TMAE")
+    p.add_argument("--consistency", default=None, metavar="CSV:COLUMN",
+                   help="score consistency with another per-frame metric, e.g. "
+                        "posthoc_flowgt.csv:flow_gt_warp_mae_hole (joined on clip/condition/seed/frame)")
     p.add_argument("--lambdas", type=float, nargs="*", default=[0.25, 0.5, 0.75])
     a = p.parse_args()
     m = pd.read_csv(a.metrics)
     for x in a.exclude:
         m = m[~m["clip"].astype(str).str.contains(x)]
-    st, n = sequence_table(m, a.relative)
+    tcol = "temporal_mae_hole"
+    if a.consistency:
+        path, tcol = a.consistency.rsplit(":", 1)
+        c = pd.read_csv(path).rename(columns={"condition": "label"})[["clip", "label", "seed", "frame", tcol]]
+        m = m.merge(c, on=["clip", "label", "seed", "frame"], how="left")
+    st, n = sequence_table(m, a.relative, tcol)
     res = curves(st, n, a.lambdas)
     print(f"{n} sequences, levels per sequence: {st.groupby(['clip','band']).size().max() + 1}")
     print("mean hole-PSNR lost (dB) at matched consistency gain:")
