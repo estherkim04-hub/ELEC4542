@@ -148,6 +148,46 @@ scancel <jobid>                          # 취소
 ```
 24시간 제한이나 오류로 끊기면 **같은 명령으로 다시 제출**하면 돼. 끝난 run은 건너뛰어.
 
+### 6-3. 새 클립 추가 (held-out 검증용, 12/13~14)
+목표: 새 RE10K 클립 5~10개. 기존 5클립에서 정한 규칙을 그대로 적용해서 검증하는 용도야.
+
+**1) annotation 풀기 (게이트웨이, 가벼움)**
+```bash
+mkdir -p ~/elec4542_data/RealEstate10K
+tar xzf <RealEstate10K.tar.gz 경로> -C ~/elec4542_data/RealEstate10K
+ls ~/elec4542_data/RealEstate10K        # test/ 폴더(.txt 파일들)가 보여야 함. 한 단계 더 들어가 있으면 그 경로를 아래 TXT로 써
+TXT=~/elec4542_data/RealEstate10K/test
+```
+
+**2) 후보 고르기**
+```bash
+cd ~/ELEC4542 && source scripts/cluster/config.sh && activate
+python scripts/re10k_candidates.py --txt-dir $TXT --sample 500 --top 25 --seed 1
+```
+`lateral`이고 `targets`가 많은 걸 위에서부터 12~15개 골라 (영상이 삭제된 게 섞여 있어서 넉넉히). 기존 5개(7842…, 8a2f…, bb6d…, db53…, f8df…)는 빼.
+
+**3) 다운로드 + depth + export (GPU 노드)**
+```bash
+gpu-interactive                         # GPU 노드로
+cd ~/ELEC4542 && source scripts/cluster/config.sh && activate
+pip install yt-dlp depth-anything-3     # 처음 한 번
+bash scripts/cluster/prepare_clips.sh $TXT <id1> <id2> <id3> ...
+```
+- 다운로드가 안 되는 영상은 `skip`으로 표시되고 넘어가. 마지막 줄 숫자 = runs 안의 시퀀스 수 (기존 15 + 새 클립×3).
+- GPU 노드에서 YouTube 접속 자체가 막혀 있으면 1~3번을 노트북/Colab에서 돌리고 `~/elec4542_data/runs/`로 scp해 (3번 섹션과 같은 방법).
+
+**4) sweep (게이트웨이에서 제출)**
+새 클립에는 C, D, fraction 전부, 기존 클립에는 τ0.9만 새로 돌아가 (끝난 run은 건너뜀).
+```bash
+MODES="fraction" BASELINES="C_selective D_reuse" SEEDS="0" \
+TAUS_FRACTION="0.5 0.75 0.9" EXTRA="--lpips" sbatch scripts/cluster/sweep.slurm
+# 끝나면
+python scripts/check_black_frames.py --results ~/elec4542_data/sweep_results
+FLOW_GT=1 sbatch scripts/cluster/flow_posthoc.slurm
+bash scripts/cluster/aggregate.sh
+```
+예상 시간: 클립당 약 10~15분 (3밴드 × 5조건 × ~25프레임 × ~2초) → 10클립이면 GPU 2개로 1~2시간.
+
 ## 7. 집계 (모든 작업이 끝난 뒤, 게이트웨이에서)
 ```bash
 cd ~/ELEC4542 && bash scripts/cluster/aggregate.sh
