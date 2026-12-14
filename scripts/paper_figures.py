@@ -66,8 +66,8 @@ def fig_hole(m, out, theta=0.073):
     fig, axes = plt.subplots(1, 2, figsize=(7.2, 2.8))
     for ax, y, ylab in ((axes[0], gain, "Flow-GT gain of reuse ↑"), (axes[1], loss, "PSNR loss of reuse (dB) ↓")):
         on = h >= theta
-        ax.scatter(h[~on], y[~on], color=GREY, s=16, label="C kept (h < θ)")
-        ax.scatter(h[on], y[on], color=ACC, s=16, label="reuse τ=0.9 (h ≥ θ)")
+        ax.scatter(h[~on], y[~on], color=GREY, s=16, label="Gate OFF (τ=0.9 effect, not selected)")
+        ax.scatter(h[on], y[on], color=ACC, s=16, label="Gate ON (τ=0.9 selected)")
         ax.axvline(theta, color="#444", lw=0.8, ls="--")
         ax.axhline(0, color="#bbb", lw=0.6)
         ax.text(theta, ax.get_ylim()[1], f" θ={theta}", fontsize=7, va="top")
