@@ -1,5 +1,4 @@
 # ELEC4542 source code
-This bundle combines the saved final experiment scripts with the matching project source files retrieved from the GitHub branch `claude/project-thread-9557as`, including the data-preparation scripts, contracts, geometry, and requirements. The three offline analysis files are included from the local final-code backup.
 Repository: https://github.com/estherkim04-hub/ELEC4542
 Use CONVENTIONS.md and scripts/cluster/config.sh for data paths.
 - Prepare RealEstate10K input (dataset and checkpoints not bundled): scripts/cluster/prepare_clips.sh.
