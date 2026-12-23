@@ -1,0 +1,182 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage{IPIU}  % style package
+
+% English translation of the Korean submission draft (for review).
+\title{When to Reuse Generated Content: Hole-Ratio Gating for\\Depth-Based Image-to-Video Generation}
+
+% Presenter is marked with a small o.
+% [After the advisor confirms] replace the block below with:
+% \IPIUAuthor
+%   {Jinseo Kim\textsuperscript{o}, Advisor Name\textsuperscript{$\dagger$}}
+%   {School of Computer Science and Engineering, College of Software, Chung-Ang University}
+%   {estherkim04@naver.com, professor@cau.ac.kr}
+% and uncomment the two footnote lines after the maketitle command.
+\IPIUAuthor
+  {Jinseo Kim\textsuperscript{o}}
+  {School of Computer Science and Engineering, College of Software, Chung-Ang University}
+  {estherkim04@naver.com}
+
+\date{}
+
+\begin{document}
+\emergencystretch=1.5em
+
+\begin{abstract}
+When a camera-motion video is generated from a single image by depth-based warping, the holes revealed in each frame must be filled by a diffusion model. Filling the holes afresh in every frame gives good fidelity but flickers, while inserting previously filled content into the 3D scene and reusing it is temporally stable but drifts from the real scene. This paper analyzes this fidelity--consistency trade-off on RealEstate10K camera trajectories. In experiments that directly control the reuse ratio, the trade-off curve was concave, and selecting reuse locations by boundary confidence, out-of-view regions, or border-type holes did not outperform random reuse at the same reuse ratio. In contrast, the benefit of reuse varied strongly across trajectories and was predicted by the warping hole ratio, which is available before inpainting. We therefore propose a rule that decides whether to reuse for a whole trajectory with a single hole-ratio threshold fixed on five development clips. On ten independent clips, the rule kept the temporal-consistency gain of fixed reuse while reducing the hole-region PSNR loss from 0.39 dB to 0.06 dB.
+\end{abstract}
+
+\maketitle
+% \renewcommand{\thefootnote}{}
+% \footnotetext{$^{\dagger}$ Corresponding author}\renewcommand{\thefootnote}{\arabic{footnote}}
+
+\begin{figure*}[!t]
+    \centering
+    \includegraphics[width=0.92\linewidth]{fig1_pipeline.pdf}
+    \caption{Overall pipeline and the hole-ratio-based reuse decision. The dashed path adds inpainted pixels to the scene when reuse is enabled.}
+    \label{fig:pipeline}
+\end{figure*}
+
+\section{Introduction}
+
+A common way to generate a camera-motion video from a single image is to lift the image to a point cloud with monocular depth, render it from new viewpoints, and fill the disoccluded holes with a generative model~\cite{wiles2020synsin,shih2020photo,ren2025gen3c,yu2025viewcrafter}. If the holes are filled independently in every frame, the same surface is painted differently from frame to frame and the video flickers. Conversely, if filled content is inserted into the 3D scene and reused in later frames, the video becomes temporally stable, but depth errors and accumulated generation errors reduce fidelity to the real scene.
+
+Recent work mostly treats this as a question of \emph{where} to reuse: it weights pixels by rendering confidence or uncertainty~\cite{zhang2025scenesplatter,wu2026engram,xu2025glimpses}, or splits reuse and generation by hole shape~\cite{jakubowska2026orca}. However, it has not been quantified whether such location selection beats random selection at the same amount of reuse, nor how the amount of reuse itself should be set per trajectory.
+
+This paper shows three things. First, by directly controlling the reuse ratio, we measure that the fidelity--consistency trade-off curve is concave. Second, we show that pixel-level selection based on confidence, out-of-view regions, or border-type holes does not beat random reuse at the same reuse ratio. Third, we show that the per-trajectory effect of reuse is predicted by the warping hole ratio, propose a ground-truth-free rule that decides reuse with a single threshold, and validate it on independent clips.
+
+\section{Related Work}
+
+SynSin synthesizes novel views of a single image by point-cloud projection~\cite{wiles2020synsin}, and 3D Photo Inpainting fills occluded regions in a layered depth representation~\cite{shih2020photo}. DiffDreamer and WonderJourney extend scenes iteratively with diffusion models and accumulate generated content~\cite{cai2023diffdreamer,yu2024wonderjourney}. GEN3C renders a depth-based point-cloud cache as the condition of a video diffusion model~\cite{ren2025gen3c}, and ViewCrafter and Voyager likewise render point-cloud or world caches to generate new views~\cite{yu2025viewcrafter,huang2025voyager}. WonderWorld and VistaDream expand a scene from a single image and reuse generated results by inserting them into the scene representation~\cite{yu2025wonderworld,wang2025vistadream}. These methods always use the whole cache and do not control the amount of reuse.
+
+Scene Splatter injects rendered latents as momentum and mixes existing content with new generation using per-pixel weights determined by Gaussian size~\cite{zhang2025scenesplatter}. ENGRAM scores memory reliability by viewing angle and temporal discounting and decides whether to store generated results with geometric checks~\cite{wu2026engram}. HomoGen adapts the strength of homography-propagated priors to content~\cite{ding2025homogen}. All of these decide \emph{where} to trust. ORCA splits holes into connected components, repairs small or elongated holes with background pixels, generates only large compact holes, and limits the number of generations per scene~\cite{jakubowska2026orca}; its thresholds are set by hand and temporal consistency is not measured. We test the effect of location selection at matched reuse ratios with controlled experiments, and address setting the per-trajectory amount of reuse from hole statistics.
+
+\begin{figure*}[!t]
+    \centering
+    \includegraphics[width=0.85\linewidth]{fig2_tradeoff.pdf}
+    \caption{Hole-region PSNR (left) and Flow-GT error (right) versus reuse ratio. Lines are fraction reuse; $\times$ marks the location-based selection methods on the development set.}
+    \label{fig:tradeoff}
+\end{figure*}
+\begin{table*}[!t]
+    \centering
+    \caption{Results on the development set (5 clips, 15 sequences, 3 seeds). $\Delta$ is the difference from the fraction-reuse curve at the same reuse ratio.}
+    \label{tab:where}
+    \begin{tabular}{lcccccccc}
+        \toprule
+        Method & Reuse ratio & PSNR$\uparrow$ & LPIPS$\downarrow$ & TMAE$\downarrow$ & Flow-GT$\downarrow$ & $\Delta$PSNR & $\Delta$TMAE & $\Delta$Flow-GT \\
+        \midrule
+        C & 0.00 & 16.29 & 0.309 & 12.95 & 13.30 & & & \\
+        Fraction $\tau=0.9$ & 0.35 & 15.25 & 0.367 & 9.68 & 10.69 & & & \\
+        Fraction $\tau=0.75$ & 0.56 & 14.74 & 0.403 & 8.04 & 9.52 & & & \\
+        Fraction $\tau=0.5$ & 0.70 & 14.35 & 0.434 & 7.11 & 8.96 & & & \\
+        D & 0.80 & 14.16 & 0.462 & 6.88 & 8.97 & & & \\
+        \midrule
+        Border-only & 0.33 & 14.85 & 0.386 & 10.19 & 11.00 & $-0.46$ & $+0.32$ & $+0.16$ \\
+        E-Proposed & 0.44 & 14.71 & 0.410 & 9.17 & 10.12 & $-0.31$ & $+0.22$ & $-0.04$ \\
+        E-Outside & 0.47 & 15.20 & 0.399 & 10.33 & 12.00 & $+0.25$ & $+1.59$ & $+1.98$ \\
+        Random region & 0.69 & 14.39 & 0.435 & 7.15 & 9.02 & $+0.03$ & $+0.00$ & $+0.05$ \\
+        \bottomrule
+    \end{tabular}
+\end{table*}
+
+\section{Method}
+
+\subsection{Pipeline and compared conditions}
+
+Fig.~\ref{fig:pipeline} shows the overall process. We estimate the depth of the source image with Depth Anything 3~\cite{lin2026da3}, build a point cloud, and render it with a z-buffer along real RealEstate10K~\cite{zhou2018stereo} camera trajectories (condition A). The set of pixels not rendered at frame $t$ is the hole mask $M_t$, and holes are filled with Stable Diffusion 1.5 inpainting~\cite{rombach2022ldm}.
+
+Selective inpainting (C) fills $M_t$ afresh in every frame without reuse. Full reuse (D) back-projects the filled pixels with background depth and adds them to the scene point cloud; in the next frame the accumulated scene is rendered and only the remaining holes are filled. Fraction reuse selects a fraction $\tau$ of D's reuse candidates as random 32-pixel tile regions, re-fills them in every frame, and keeps only the rest in the scene. $\tau=1$ corresponds to C and $\tau=0$ to D. Note that $\tau$ is the fraction of candidates that are re-filled and differs from the fraction of output pixels that are actually reused (hereafter the reuse ratio). For comparison with location-based selection, we also evaluate selecting reused pixels with the confidence
+\begin{equation}
+c(p) = \exp\left(-\alpha\, e_{\mathrm{bnd}}(p) - \beta\, e_{\mathrm{rep}}(p)\right)
+\label{eq:conf}
+\end{equation}
+built from boundary distance and reprojection error (E-Proposed), reusing only pixels outside the source camera's view (E-Outside), and reusing only border-type holes (Border-only).
+
+\subsection{Hole-ratio-based reuse decision}
+
+For each trajectory, we compute the mean hole ratio of condition A,
+\begin{equation}
+h = \frac{1}{T-1}\sum_{t=1}^{T-1} \frac{|M_t|}{HW},
+\label{eq:h}
+\end{equation}
+before inpainting. The source frame $t=0$ is excluded, and we use the holes of condition A rather than the holes left after reuse. This value needs no ground truth, but requires the whole camera trajectory before generation. The reuse policy is defined by a single threshold $\theta$:
+\begin{equation}
+\pi(h) =
+\begin{cases}
+\text{Fraction reuse}~(\tau=0.9), & h \ge \theta \\
+\text{C (no reuse)}, & h < \theta
+\end{cases}
+\label{eq:gate}
+\end{equation}
+$\theta$ is set once on the development clips. We sort the development trajectories by descending $h$, assign reuse within an average PSNR-loss budget $B$, and set $\theta$ to the smallest $h$ among the assigned trajectories. With $B=0.5$ dB, the seven sequences with the largest $h$ had an average loss of 0.468 dB and adding the eighth gave 0.517 dB, yielding $\theta=0.0727$, which is applied unchanged to the evaluation clips.
+
+\section{Experiments and Analysis}
+
+\subsection{Setup}
+\begin{figure*}[!t]
+    \centering
+    \includegraphics[width=0.85\linewidth]{fig3_hole_vs_effect.pdf}
+    \caption{Hole ratio $h$ of the 27 evaluation sequences versus the Flow-GT gain (left) and PSNR loss (right) of $\tau=0.9$ reuse. The dashed line is $\theta$ fixed on the development set.}
+    \label{fig:hole}
+\end{figure*}
+
+We selected clips from the RealEstate10K test split with large lateral motion and less than 15 degrees of rotation. For each clip we built sequences of up to 25 frames for normalized translation bands $d \in \{0.05, 0.1, 0.2\}$ and used the real frames of the same camera as ground truth. The resolution is $1024\times576$. The development set has 5 clips and 15 sequences (3 seeds); the evaluation set has 10 newly selected clips and 27 sequences (1 seed).
+
+Fidelity is measured with PSNR and LPIPS~\cite{zhang2018lpips} inside condition A's hole mask, which is shared by all conditions. Temporal consistency is measured with two metrics. TMAE reprojects the pixels of frame $t-1$ to $t$ with condition A's depth and camera and measures the color difference inside the holes. Flow-GT computes RAFT~\cite{teed2020raft} optical flow and a forward--backward valid mask once on the ground-truth frame pair, warps each condition's output with that flow, and measures the error. In Flow-GT all conditions are evaluated on the same pixels (89\% on average), and the Spearman correlation between the two metrics over sequence--condition pairs was 0.92. Numbers are per-sequence frame means averaged with equal weight, and confidence intervals use a clip-level bootstrap (2000 resamples).
+
+\subsection{Trade-off versus reuse ratio}
+
+As shown in Fig.~\ref{fig:tradeoff}, more reuse lowers fidelity and improves consistency, but the relation is concave. On the development set, $\tau=0.75$ (56\% reuse) obtained 81\% (TMAE) and 87\% (Flow-GT) of D's consistency gain at 73\% of D's PSNR loss. On the evaluation set, $\tau=0.5$ was even better than D in Flow-GT (13.14 vs.\ 13.88). Maximum reuse is therefore not optimal.
+
+\subsection{Effect of location-based selection}
+
+Table~\ref{tab:where} shows the development results. $\Delta$ is the difference from linear interpolation of the fraction-reuse curve at the same reuse ratio. Confidence-based E-Proposed and Border-only had lower fidelity at the same reuse ratio. E-Outside gained 0.25 dB PSNR but was 1.98 worse in Flow-GT, losing most of its consistency gain on common pixels. Random-region reuse matched the curve. Moreover, the correlation of 0.13 between the confidence of Eq.~(\ref{eq:conf}) and reuse error on one clip was not reproduced on five clips. The effect of reuse depended on how much was reused rather than on what was selected.
+
+\begin{figure*}[!t]
+    \centering
+    \includegraphics[width=0.92\linewidth]{fig4_qualitative.pdf}
+    \caption{Qualitative comparison ($d=0.1$, frame 12, seed 0). Green borders mark the actual output of the proposed rule. Top: \texttt{re10k\_6ed53f7a04720147} ($h=0.174\geq\theta$), where the rule selects $\tau=0.9$ reuse. C creates an object that is not in the scene (bottom right) and reuse stretches the area around the bowl; the hole PSNR of this frame is 13.66 dB for C and 14.30 dB for reuse. Bottom: \texttt{re10k\_38a9a0f5e76103d2} ($h=0.036<\theta$), where the rule outputs C and the $\tau=0.9$ result is shown only for comparison with the policy that is not applied. The holes are small and the two results are nearly identical (hole PSNR 17.68 vs.\ 17.27 dB). Temporal flicker is not visible in a single frame.}
+    \label{fig:qual}
+\end{figure*}
+
+\subsection{Hole ratio and the effect of reuse}
+
+The TMAE reduction obtained per 1 dB of fidelity lost when moving from C to D ranged from 0.06 to more than 80 across development sequences. The hole ratio $h$ was strongly correlated with D's consistency gain (Spearman $\rho=0.72$ development, $0.70$ evaluation) and weakly negatively correlated with the fidelity loss ($\rho=-0.19$ development, $-0.34$ evaluation). As Fig.~\ref{fig:hole} shows, trajectories with small holes gain little or nothing from reuse and only lose fidelity, while trajectories with large holes gain a lot with small or even negative fidelity loss. Fig.~\ref{fig:qual} shows example frames of the two cases.
+
+\subsection{Validation on independent clips}
+
+Table~\ref{tab:heldout} shows the change relative to C when $\theta=0.0727$ from the development set is fixed and Eq.~(\ref{eq:gate}) is applied to the evaluation set. The proposed rule reused in only 16 of 27 sequences. Relative to fixed $\tau=0.9$, the PSNR-loss difference was $-0.33$ dB (95\% CI $[-0.61, -0.09]$), which is significant, while the TMAE-gain difference $-0.15$ ($[-0.73, 0.64]$) and the Flow-GT-gain difference $+0.26$ ($[-0.27, 1.03]$) were not. The fidelity loss was thus reduced by 85\%, with no significant difference observed in consistency gain; this does not imply statistical equivalence of the two policies' consistency. With a seed-0-only development set, $\theta=0.085$ and the result was the same (loss 0.06 dB, Flow-GT gain 2.47). Excluding two evaluation clips with remaining high-error frames, the loss was 0.10 vs.\ 0.32 dB and the Flow-GT gain 1.95 vs.\ 2.05.
+
+\begin{table}[t]
+    \centering
+    \caption{Change relative to C on the evaluation set (10 clips, 27 sequences).}
+    \label{tab:heldout}
+    \small
+    \setlength{\tabcolsep}{3pt}
+    \begin{tabular}{lcccc}
+        \toprule
+        Policy & Reuse & PSNR loss$\downarrow$ & TMAE gain$\uparrow$ & Flow-GT gain$\uparrow$ \\
+        \midrule
+        D & 27/27 & 1.70 & 6.71 & 2.64 \\
+        $\tau=0.5$ & 27/27 & 1.27 & 6.56 & 3.38 \\
+        $\tau=0.75$ & 27/27 & 0.71 & 5.65 & 3.28 \\
+        $\tau=0.9$ & 27/27 & 0.39 & 3.79 & 2.25 \\
+        Proposed rule & 16/27 & \textbf{0.06} & 3.64 & \textbf{2.50} \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+The proposed rule does not guarantee a fidelity budget for individual videos: 22\% of evaluation sequences lost 0.5 dB or more, and the cost of reuse differed between the development and evaluation sets ($\tau=0.9$ loss 1.05 dB vs.\ 0.39 dB). Further limitations are the small number of clips, the single seed of the evaluation set, and the requirement to know the full camera trajectory before generation.
+
+\section{Conclusion}
+
+In depth-based image-to-video generation, the effect of reusing generated content depended on the amount of reuse rather than its location. The reuse trade-off curve was concave, and the per-trajectory effect was predicted by the warping hole ratio computed before inpainting. A rule that decides reuse with a single hole-ratio threshold kept the temporal consistency of fixed reuse on ten independent clips while reducing the hole-region PSNR loss by 85\%, from 0.39 dB to 0.06 dB. Per-frame adaptation and extension to video diffusion models are left for future work.
+
+\section*{Acknowledgments}
+
+The experiments in this work used the computing resources of the HKU CS GPU Farm.
+
+\bibliographystyle{ieeetr}
+\bibliography{main}
+
+\end{document}

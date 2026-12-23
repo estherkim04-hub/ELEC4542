@@ -77,7 +77,8 @@ def test_selective_composite_preserves_visible(scene):
 @pytest.mark.parametrize("condition", CONDITIONS)
 def test_pipeline_runs(scene, condition):
     poses = [make_pose(tx) for tx in (0.0, 0.05, 0.1)]
-    frames = run_sequence(scene, poses, condition)
+    kw = {"tau": 0.5} if condition == "E_conf" else {}
+    frames = run_sequence(scene, poses, condition, **kw)
     assert len(frames) == 3
     for f in frames:
         check_rgb(f["rgb"])

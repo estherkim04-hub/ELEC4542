@@ -135,3 +135,103 @@ def temporal_reprojection_error(rgb0, rgb1, depth0, depth1, K, T0, T1,
     error = np.abs(ref_rgb[consistent].astype(np.float32) - sampled_rgb[consistent].astype(np.float32)).mean()
     return {"temporal_mae": float(error), "matches": matched,
             "candidate_pixels": n, "match_fraction": float(matched / n)}
+
+
+# --------------------------------------------------------------------------- #
+# Fixed-region evaluation shared by the tau sweep and post-hoc scoring
+# --------------------------------------------------------------------------- #
+def frame_metrics(rgb, gt, fixed_hole, own_hole=None, border=None,
+                  use_lpips=False, device="cpu"):
+    """Per-frame quality against ground truth on regions that are the SAME for
+    every condition: `fixed_hole` is Condition A's hole mask for this view.
+
+    Keys: <region>_{MAE,PSNR,SSIM[,LPIPS]} for visible / hole / border /
+    disocclusion, and, when `own_hole` (this condition's render holes, smaller
+    under reuse) is given, hole_reused_* (fixed hole pixels this condition
+    re-rendered from the scene) and hole_fresh_* (pixels inpainted this frame),
+    plus reuse_fraction = |hole_reused| / |fixed_hole|.
+    """
+    regions = hole_regions(fixed_hole, border)
+    out = {"fixed_hole_fraction": float(fixed_hole.mean())}
+    if own_hole is not None:
+        check_mask(own_hole, "own_hole")
+        regions["hole_reused"] = fixed_hole & ~own_hole
+        regions["hole_fresh"] = fixed_hole & own_hole
+        out["own_hole_fraction"] = float(own_hole.mean())
+        out["reuse_fraction"] = (float(regions["hole_reused"].sum() / fixed_hole.sum())
+                                 if fixed_hole.any() else float("nan"))
+    for name, region in regions.items():
+        out[f"{name}_MAE"] = mae(rgb, gt, region)
+        out[f"{name}_PSNR"] = psnr(rgb, gt, region)
+        out[f"{name}_SSIM"] = ssim(rgb, gt, region)
+        if use_lpips:
+            out[f"{name}_LPIPS"] = lpips_region(rgb, gt, region, device=device)
+    return out
+
+
+def flow_field(rgb0, rgb1, flow_fn, fb_tol=1.0):
+    """Backward flow t -> t-1 and its forward-backward-consistent, in-bounds mask.
+
+    Computed once on a reference pair (e.g. the GT frames) it gives every condition
+    the same correspondences and the same valid pixels (see flow_warping_error(field=...)).
+    """
+    import cv2
+    check_rgb(rgb0); check_rgb(rgb1)
+    f10 = np.asarray(flow_fn(rgb1, rgb0), np.float32)   # t -> t-1
+    f01 = np.asarray(flow_fn(rgb0, rgb1), np.float32)   # t-1 -> t
+    gy, gx = np.mgrid[0:H, 0:W].astype(np.float32)
+    mx, my = gx + f10[..., 0], gy + f10[..., 1]
+    back = cv2.remap(f01, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+    fb = np.linalg.norm(f10 + back, axis=2)
+    inb = (mx >= 0) & (mx <= W - 1) & (my >= 0) & (my <= H - 1)
+    return f10, inb & (fb <= fb_tol)
+
+
+def flow_warping_error(rgb0, rgb1, region, flow_fn=None, fb_tol=1.0, field=None):
+    """Depth-free flicker metric: warp frame t-1 onto frame t with optical flow.
+
+    flow_fn(a, b) -> (H, W, 2) flow from a to b in pixels (x, y). Pixels of
+    `region` (in frame t) whose forward-backward flow disagrees by more than
+    `fb_tol` px are treated as occluded and skipped. Unlike
+    temporal_reprojection_error it does not use the background-depth guess that
+    Condition D itself uses, so it cannot favour D by construction.
+    field=(f10, ok) from flow_field() uses fixed correspondences instead of the
+    output's own flow, so all conditions are scored on the same pixels.
+    Returns {"flow_warp_mae", "flow_valid_fraction"}.
+    """
+    import cv2
+    check_rgb(rgb0); check_rgb(rgb1); check_mask(region)
+    if not region.any():
+        return {"flow_warp_mae": float("nan"), "flow_valid_fraction": float("nan")}
+    f10, ok = field if field is not None else flow_field(rgb0, rgb1, flow_fn, fb_tol)
+    gy, gx = np.mgrid[0:H, 0:W].astype(np.float32)
+    warped0 = cv2.remap(rgb0, gx + f10[..., 0], gy + f10[..., 1], cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_CONSTANT)
+    valid = region & ok
+    if not valid.any():
+        return {"flow_warp_mae": float("nan"), "flow_valid_fraction": 0.0}
+    err = np.abs(warped0.astype(np.float32) - rgb1.astype(np.float32))[valid].mean()
+    return {"flow_warp_mae": float(err),
+            "flow_valid_fraction": float(valid.sum() / region.sum())}
+
+
+_RAFT = None
+
+def raft_flow(device="cuda"):
+    """torchvision RAFT-large as a flow_fn for flow_warping_error (GPU advised)."""
+    import torch
+    from torchvision.models.optical_flow import raft_large, Raft_Large_Weights
+    global _RAFT
+    if _RAFT is None or _RAFT[0] != device:
+        weights = Raft_Large_Weights.DEFAULT
+        _RAFT = (device, raft_large(weights=weights).eval().to(device))
+    model = _RAFT[1]
+
+    def flow_fn(a, b):
+        def t(x):
+            x = torch.from_numpy(x.copy()).permute(2, 0, 1)[None].float().to(device)
+            return x / 127.5 - 1.0
+        with torch.inference_mode():
+            f = model(t(a), t(b))[-1]
+        return f[0].permute(1, 2, 0).cpu().numpy()
+    return flow_fn
