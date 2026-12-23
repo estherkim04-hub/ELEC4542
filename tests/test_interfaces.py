@@ -77,8 +77,22 @@ def test_selective_composite_preserves_visible(scene):
 @pytest.mark.parametrize("condition", CONDITIONS)
 def test_pipeline_runs(scene, condition):
     poses = [make_pose(tx) for tx in (0.0, 0.05, 0.1)]
-    frames = run_sequence(scene, poses, condition)
+    kw = {"tau": 0.5} if condition == "E_conf" else {}
+    frames = run_sequence(scene, poses, condition, **kw)
     assert len(frames) == 3
     for f in frames:
         check_rgb(f["rgb"])
         check_mask(f["hole_mask"])
+
+
+@pytest.fixture(autouse=True)
+def fake_diffusion_backend():
+    from dvid.inpainting import set_inpainting_backend
+    def fake(rgb, hole, seed):
+        out = rgb.copy()
+        out[hole] = np.random.default_rng(seed).integers(
+            0, 256, size=(int(hole.sum()), 3), dtype=np.uint8)
+        return out
+    set_inpainting_backend(fake)
+    yield
+    set_inpainting_backend(None)
