@@ -15,8 +15,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 import heldout_budget as hb  # noqa: E402
 
 FRAC = ["C_selective", "E_fraction_tau0.90", "E_fraction_tau0.75", "E_fraction_tau0.50", "D_reuse"]
-GATES = {"E_border_only_tau1.00": "Border-only", "E_proposed_tau0.20": "E-Proposed",
-         "E_outside_tau1.00": "E-Outside", "E_random_region_tau1.00": "Random-region"}
+GATES = {"E_border_only_tau1.00": "Border-only", "E_proposed_tau0.20": "Confidence",
+         "E_outside_tau1.00": "Outside-view", "E_random_region_tau1.00": "Random-region"}
 GREY, ACC, ACC2 = "#8a8a8a", "#1f5fbf", "#c2410c"
 
 
@@ -45,7 +45,8 @@ def fig_tradeoff(m, out):
         g = means(m[m.dev]).reindex(list(GATES)).dropna()
         ax.scatter(g.reuse_fraction, g[col], marker="x", color=ACC2, s=30, zorder=3, label="Where-gating (dev)")
         for k, r in g.iterrows():
-            ax.annotate(GATES[k], (r.reuse_fraction, r[col]), fontsize=6.5, xytext=(3, 3),
+            below = GATES[k] == "Confidence" and col == "hole_PSNR"  # would overlap Border-only
+            ax.annotate(GATES[k], (r.reuse_fraction, r[col]), fontsize=6.5, xytext=(3, -9 if below else 3),
                         textcoords="offset points", color=ACC2)
         ax.set_xlabel("Reuse fraction of hole pixels")
         ax.set_ylabel(ylab)
@@ -81,6 +82,29 @@ def fig_hole(m, out, theta=0.073):
         fig.savefig(os.path.join(out, f"fig3_hole_vs_effect.{ext}"), dpi=200)
 
 
+def fig_temporal(m, out, seqs=(("re10k_6ed53f7a04720147_d0.1", "Kitchen (gate ON)"),
+                               ("re10k_38a9a0f5e76103d2_d0.1", "Bedroom (gate OFF)"))):
+    """Per-frame Flow-GT error of the two Fig. 4 sequences (seed 0), C against tau=0.9."""
+    fig, axes = plt.subplots(1, 2, figsize=(3.5, 1.75), sharey=True)
+    for ax, (clip, title) in zip(axes, seqs):
+        for lab, color, ls, name in (("C_selective", GREY, "--", "C (fresh)"),
+                                     ("E_fraction_tau0.90", ACC, "-", "Reuse (τ=0.9)")):
+            s = m[(m["clip"] == clip) & (m.label == lab) & (m.seed == 0) & (m.frame > 0)].sort_values("frame")
+            print(title, name, "mean Flow-GT %.2f" % s.flow_gt_warp_mae_hole.mean())
+            ax.plot(s.frame, s.flow_gt_warp_mae_hole, ls, color=color, lw=1.3, label=name)
+        ax.set_title(title, fontsize=7.5)
+        ax.set_xlabel("Frame", fontsize=7)
+        ax.tick_params(labelsize=6.5)
+        ax.grid(alpha=0.3, lw=0.5)
+        ax.spines[["top", "right"]].set_visible(False)
+    axes[0].set_ylim(0, None)  # shared; set after both panels are drawn
+    axes[0].set_ylabel("Flow-GT error ↓", fontsize=7)
+    axes[1].legend(fontsize=6.5, frameon=False, loc="upper right")
+    fig.tight_layout(pad=0.3, w_pad=0.8)
+    for ext in ("png", "pdf"):
+        fig.savefig(os.path.join(out, f"fig5_temporal.{ext}"), dpi=200)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("metrics")
@@ -92,6 +116,7 @@ def main():
     m = load(a.metrics, a.flowgt)
     fig_tradeoff(m, a.out)
     fig_hole(m, a.out, a.theta)
+    fig_temporal(m, a.out)
 
 
 if __name__ == "__main__":
