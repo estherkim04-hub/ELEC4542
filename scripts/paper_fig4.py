@@ -1,7 +1,8 @@
-"""Qualitative figure (Fig. 4): GT | C | tau=0.9 for a gate-ON and a gate-OFF sequence.
+"""Qualitative figure (Fig. 4): one full frame plus the same crop in consecutive frames.
 
-Usage: python scripts/paper_fig4.py <frame_dir> <out_prefix> [on_label] [off_label]
-<frame_dir> holds ON_GT.jpg, ON_C.png, ON_Fraction.png, OFF_GT.jpg, OFF_C.png, OFF_Fraction.png.
+  python scripts/paper_fig4.py <root> <out_prefix>
+<root> holds runs/<seq>/gt/frame_XXXX.jpg and sweep_results/<seq>/<label>/seed0/frame_XXXX.png.
+Rows are GT, C and tau=0.9 for a gate-ON and a gate-OFF test sequence.
 """
 import sys
 from pathlib import Path
@@ -10,44 +11,39 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.patches import Rectangle
 from PIL import Image
 
-src, out = Path(sys.argv[1]), sys.argv[2]
-NAMES = [("GT.jpg", "Ground truth"), ("C.png", "C (fresh inpaint)"), ("Fraction.png", r"Reuse ($\tau=0.9$)")]
+root, out = Path(sys.argv[1]), sys.argv[2]
+FRAMES, FULL = (10, 11, 12, 13), 12
+GREEN, RED = "#1a9850", "#d7301f"
+ROWS = [("Ground truth", "runs/{s}/gt/frame_{f:04d}.jpg"),
+        ("C (fresh)", "sweep_results/{s}/C_selective/seed0/frame_{f:04d}.png"),
+        ("Reuse (τ=0.9)", "sweep_results/{s}/E_fraction_tau0.90/seed0/frame_{f:04d}.png")]
+# sequence, block title, row holding the rule's actual output, crop (x, y, w, h)
+SCENES = [("re10k_6ed53f7a04720147_d0.1", "Kitchen, gate ON ($h=0.174$)", 2, (600, 360, 384, 216)),
+          ("re10k_38a9a0f5e76103d2_d0.1", "Bedroom, gate OFF ($h=0.036$)", 1, (640, 300, 384, 216))]
 
-
-def load(key, name):
-    return np.asarray(Image.open(src / f"{key}_{name}").convert("RGB"))
-
-
-on = [load("ON", n) for n, _ in NAMES]
-off = [load("OFF", n) for n, _ in NAMES]
-h_full = on[0].shape[0] / on[0].shape[1]
-fig, axes = plt.subplots(2, 3, figsize=(7.0, 7.0 / 3 * 2 * h_full + 0.3),
-                         gridspec_kw=dict(hspace=0.03, wspace=0.02))
-rows = [(on, "Gate ON\n" + (sys.argv[3] if len(sys.argv) > 3 else "")),
-        (off, "Gate OFF\n" + (sys.argv[4] if len(sys.argv) > 4 else ""))]
-# column of the proposed rule's actual output in each row: ON -> reuse (tau=0.9), OFF -> C
-PROPOSED = {0: 2, 1: 1}
-GREEN = "#1a9850"
-for r, (ims, lab) in enumerate(rows):
-    for c, im in enumerate(ims):
-        ax = axes[r, c]
-        ax.imshow(im)
-        ax.set_xticks([]); ax.set_yticks([])
-        chosen = PROPOSED[r] == c
-        for sp in ax.spines.values():
-            sp.set_linewidth(2.2 if chosen else 0.4)
-            sp.set_edgecolor(GREEN if chosen else "black")
-        if chosen:
-            ax.text(0.015, 0.97, "Proposed output", transform=ax.transAxes, fontsize=6.5, va="top", ha="left",
-                    color="white", bbox=dict(boxstyle="square,pad=0.25", fc=GREEN, ec="none"))
-        elif c > 0:
-            ax.text(0.015, 0.97, "Not selected", transform=ax.transAxes, fontsize=6.5, va="top", ha="left",
-                    color="white", bbox=dict(boxstyle="square,pad=0.25", fc="#555555", ec="none"))
-        if r == 0:
-            ax.set_title(NAMES[c][1], fontsize=8, pad=3)
-        if c == 0:
-            ax.set_ylabel(lab, fontsize=8)
-fig.savefig(out + ".pdf", bbox_inches="tight", pad_inches=0.01, dpi=300)
-fig.savefig(out + ".png", bbox_inches="tight", pad_inches=0.01, dpi=200)
+fig = plt.figure(figsize=(7.0, 4.95))
+outer = fig.add_gridspec(2, 1, hspace=0.13, left=0.05, right=0.998, top=0.95, bottom=0.004)
+for b, (seq, title, chosen, (x, y, w, h)) in enumerate(SCENES):
+    grid = outer[b].subgridspec(3, 5, hspace=0.05, wspace=0.03)
+    for r, (name, path) in enumerate(ROWS):
+        for c, f in enumerate((FULL,) + FRAMES):
+            im = np.asarray(Image.open(root / path.format(s=seq, f=f)).convert("RGB"))
+            ax = fig.add_subplot(grid[r, c])
+            ax.imshow(im if c == 0 else im[y:y + h, x:x + w], aspect="auto")
+            ax.set_xticks([]); ax.set_yticks([])
+            for sp in ax.spines.values():
+                sp.set_linewidth(1.8 if r == chosen else 0.4)
+                sp.set_edgecolor(GREEN if r == chosen else "black")
+            if c == 0:
+                ax.add_patch(Rectangle((x, y), w - 4, h - 4, fill=False, ec=RED, lw=1.0))
+                ax.set_ylabel(name, fontsize=6.5, labelpad=2)
+                if r == chosen:
+                    ax.text(0.02, 0.96, "Proposed output", transform=ax.transAxes, fontsize=5.5, va="top",
+                            color="white", bbox=dict(boxstyle="square,pad=0.2", fc=GREEN, ec="none"))
+            if r == 0:
+                ax.set_title(title if c == 0 else f"Frame {f}", fontsize=6.5, pad=2.5)
+fig.savefig(out + ".pdf", dpi=300)
+fig.savefig(out + ".png", dpi=250)
